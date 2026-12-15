@@ -1,0 +1,728 @@
+[
+  {
+    "id": "def-gst",
+    "category": "GST",
+    "filing": "GST",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "GST registration certificate (REG-06)",
+        "received": false
+      },
+      {
+        "name": "Principal place of business proof",
+        "received": false
+      },
+      {
+        "name": "Additional place proof (if applicable)",
+        "received": false
+      },
+      {
+        "name": "GSTIN details / amendment orders (if any)",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-pan",
+    "category": "PAN",
+    "filing": "PAN",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "PAN application acknowledgement (if new application)",
+        "received": false
+      },
+      {
+        "name": "PAN card / e-PAN",
+        "received": false
+      },
+      {
+        "name": "Date of incorporation / birth proof, as applicable",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-tan-tds",
+    "category": "TAN / TDS",
+    "filing": "TAN / TDS",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "TAN application acknowledgement (if new application)",
+        "received": false
+      },
+      {
+        "name": "TAN allotment proof",
+        "received": false
+      },
+      {
+        "name": "Recent TDS challans and returns (if applicable)",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-epfo-pf",
+    "category": "EPFO / PF",
+    "filing": "EPFO / PF",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "EPFO establishment ID / registration proof",
+        "received": false
+      },
+      {
+        "name": "Employee list and joining details",
+        "received": false
+      },
+      {
+        "name": "UAN details (where applicable)",
+        "received": false
+      },
+      {
+        "name": "Recent ECR and PF payment challans",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-esic",
+    "category": "ESIC",
+    "filing": "ESIC",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "ESIC employer code / registration proof",
+        "received": false
+      },
+      {
+        "name": "Employee and wage details",
+        "received": false
+      },
+      {
+        "name": "Recent contribution records / challans",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-professional-tax",
+    "category": "Professional Tax",
+    "filing": "Professional Tax",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "PT registration / enrolment certificate (as applicable)",
+        "received": false
+      },
+      {
+        "name": "Employee list and salary details",
+        "received": false
+      },
+      {
+        "name": "Recent PT returns / payment challans",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-shops-establishments",
+    "category": "Shops & Establishments",
+    "filing": "Shops & Establishments",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "Registration certificate",
+        "received": false
+      },
+      {
+        "name": "Employee count and commencement details",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-factory-licence",
+    "category": "Factory Licence",
+    "filing": "Factory Licence",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "Factory licence / registration",
+        "received": false
+      },
+      {
+        "name": "Approved building plan",
+        "received": false
+      },
+      {
+        "name": "Occupier / manager details",
+        "received": false
+      },
+      {
+        "name": "Worker strength and machinery details",
+        "received": false
+      },
+      {
+        "name": "Safety / stability certificates (as applicable)",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-fssai",
+    "category": "FSSAI",
+    "filing": "FSSAI",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "FSSAI registration / licence",
+        "received": false
+      },
+      {
+        "name": "Food business and product details",
+        "received": false
+      },
+      {
+        "name": "Food safety plan / water report (if applicable)",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-iec-import-export",
+    "category": "IEC – Import / Export",
+    "filing": "IEC – Import / Export",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "IEC certificate",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory details",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-udyam-msme",
+    "category": "Udyam – MSME",
+    "filing": "Udyam – MSME",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "Udyam certificate",
+        "received": false
+      },
+      {
+        "name": "Business activity / NIC details",
+        "received": false
+      },
+      {
+        "name": "Investment and turnover details",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-pollution-control",
+    "category": "Pollution Control",
+    "filing": "Pollution Control",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "Consent to Establish (CTE), if applicable",
+        "received": false
+      },
+      {
+        "name": "Consent to Operate (CTO), if applicable",
+        "received": false
+      },
+      {
+        "name": "Process / capacity and premises details",
+        "received": false
+      },
+      {
+        "name": "Waste / emission and pollution-control details",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-fire-safety",
+    "category": "Fire & Safety",
+    "filing": "Fire & Safety",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "Fire NOC / fire safety certificate",
+        "received": false
+      },
+      {
+        "name": "Approved building plan / occupancy proof",
+        "received": false
+      },
+      {
+        "name": "Fire equipment inspection / maintenance records",
+        "received": false
+      }
+    ]
+  },
+  {
+    "id": "def-other-industry-licences",
+    "category": "Other Industry Licences",
+    "filing": "Other Industry Licences",
+    "items": [
+      {
+        "name": "Business PAN card",
+        "received": false
+      },
+      {
+        "name": "Entity registration proof (COI / partnership deed / LLP / trust deed)",
+        "received": false
+      },
+      {
+        "name": "MOA & AOA (company only)",
+        "received": false
+      },
+      {
+        "name": "Owner / partner / director ID and PAN",
+        "received": false
+      },
+      {
+        "name": "Authorised signatory proof / board resolution",
+        "received": false
+      },
+      {
+        "name": "Business address proof (utility bill / property tax receipt)",
+        "received": false
+      },
+      {
+        "name": "Rent / lease agreement or owner NOC (if applicable)",
+        "received": false
+      },
+      {
+        "name": "Bank proof (cancelled cheque / statement)",
+        "received": false
+      },
+      {
+        "name": "Applicable licence / registration certificate",
+        "received": false
+      },
+      {
+        "name": "Application / approval and renewal records",
+        "received": false
+      },
+      {
+        "name": "Inspection reports / compliance evidence",
+        "received": false
+      }
+    ]
+  }
+]

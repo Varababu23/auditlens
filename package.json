@@ -1,0 +1,14 @@
+{
+  "name": "auditlens",
+  "private": true,
+  "description": "AuditLens monorepo: frontend (React/Vite), backend (FastAPI), database (PostgreSQL). Dependencies live in frontend/ and backend/.",
+  "scripts": {
+    "postinstall": "npm --prefix frontend install",
+    "setup": "./dev.sh setup",
+    "up": "./dev.sh up",
+    "down": "./dev.sh down",
+    "test": "./dev.sh test",
+    "dev": "npm --prefix frontend run dev",
+    "build": "npm --prefix frontend run build"
+  }
+}

@@ -1,0 +1,26 @@
+-- AuditLens — Rollback for M012 indexes. Run BEFORE AuditLens_Migration_Rollback.sql.
+DROP INDEX IF EXISTS workflow_schema.ix_tasks_tenant_status_due;
+DROP INDEX IF EXISTS workflow_schema.ix_tasks_assigned_status;
+DROP INDEX IF EXISTS workflow_schema.ix_tasks_organization;
+DROP INDEX IF EXISTS workflow_schema.ix_task_assignees_user;
+DROP INDEX IF EXISTS workflow_schema.ix_notifications_user_read;
+DROP INDEX IF EXISTS security_schema.ix_activity_entity;
+DROP INDEX IF EXISTS core_schema.ix_organizations_tenant_active;
+DROP INDEX IF EXISTS core_schema.ix_users_tenant_role;
+DROP INDEX IF EXISTS notice_schema.ix_notices_status_due;
+DROP INDEX IF EXISTS communication_schema.ix_conv_participants_user;
+DROP INDEX IF EXISTS communication_schema.ix_conversations_org;
+DROP INDEX IF EXISTS communication_schema.ix_messages_conv_sent;
+DROP INDEX IF EXISTS document_schema.ix_documents_filters;
+DROP INDEX IF EXISTS document_schema.ix_doc_request_items_req;
+DROP INDEX IF EXISTS workflow_schema.ix_calendar_owner_date;
+DROP INDEX IF EXISTS workflow_schema.ix_calendar_shares_user;
+DROP INDEX IF EXISTS billing_schema.ix_subscriptions_status;
+DROP INDEX IF EXISTS core_schema.ix_user_sessions_user;
+DROP INDEX IF EXISTS communication_schema.ix_attachments_message;
+DROP INDEX IF EXISTS communication_schema.ix_attachments_document;
+DROP INDEX IF EXISTS communication_schema.ix_messages_unread;
+DROP INDEX IF EXISTS document_schema.ix_parquet_refs_message;
+DROP INDEX IF EXISTS document_schema.ix_parquet_refs_document;
+DROP INDEX IF EXISTS document_schema.ix_parquet_refs_file;
+DROP INDEX IF EXISTS document_schema.ix_parquet_files_conv;

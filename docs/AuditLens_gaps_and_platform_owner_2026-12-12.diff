@@ -1,0 +1,1902 @@
+--- live/backend/app/core/deps.py
++++ new/backend/app/core/deps.py
+@@ -3,7 +3,7 @@
+ from uuid import UUID
+ 
+ import jwt
+-from fastapi import Depends, HTTPException, status
++from fastapi import Depends, HTTPException, Request, status
+ from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
+ 
+ from app.core import db
+@@ -21,7 +21,7 @@
+     full_name: str
+ 
+ 
+-def get_current_user(cred: HTTPAuthorizationCredentials = Depends(_bearer)) -> CurrentUser:
++def get_current_user(request: Request, cred: HTTPAuthorizationCredentials = Depends(_bearer)) -> CurrentUser:
+     if cred is None:
+         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "Not authenticated")
+     try:
+@@ -32,11 +32,15 @@
+         row = conn.execute(
+             """SELECT u.user_id, u.tenant_id, u.email, u.full_name, r.role_code
+                  FROM core_schema.users u JOIN core_schema.roles r ON r.role_id = u.role_id
++                 JOIN core_schema.tenants t ON t.tenant_id = u.tenant_id AND t.is_active AND NOT t.is_deleted  -- a switched-off firm is out at once
+                 WHERE u.user_id = %s AND u.tenant_id = %s AND u.is_active AND NOT u.is_deleted""",
+             (payload["sub"], payload["tid"]),
+         ).fetchone()
+     if row is None:
+         raise HTTPException(status.HTTP_401_UNAUTHORIZED, "User not found or inactive")
++    # the platform owner manages firms, but never opens the clients, files or messages inside a firm
++    if row["role_code"] == "platform_owner" and not request.url.path.startswith(("/api/v1/platform/", "/api/v1/auth/")):
++        raise HTTPException(status.HTTP_403_FORBIDDEN, "The platform owner works only in the Platform screens")
+     return CurrentUser(row["user_id"], row["tenant_id"], row["role_code"], row["email"], row["full_name"])
+ 
+ 
+@@ -54,6 +58,19 @@
+     return conn.execute("SELECT 1 FROM core_schema.user_permissions WHERE user_id = %s AND screen = %s AND NOT is_deleted AND NOT can_view", (user_id, screen)).fetchone() is None
+ 
+ 
++def may_do(conn, user: CurrentUser, screen: str, action: str) -> bool:
++    """False when User Management > Permissions took this right away (action: create, edit or delete). The super admin keeps every right."""
++    assert action in ("create", "edit", "delete")
++    return user.role == "super_admin" or conn.execute(
++        f"SELECT 1 FROM core_schema.user_permissions WHERE user_id = %s AND screen = %s AND NOT is_deleted AND NOT can_{action}", (user.id, screen)).fetchone() is None
++
++
++def require_right(conn, user: CurrentUser, screen: str, action: str) -> None:
++    if not may_do(conn, user, screen, action):
++        words = {"create": "add", "edit": "change", "delete": "delete"}[action]
++        raise HTTPException(status.HTTP_403_FORBIDDEN, f"You do not have the right to {words} in {screen.capitalize()} (User Management > Permissions)")
++
++
+ def require_screen(screen: str) -> Callable[[CurrentUser], CurrentUser]:
+     def checker(user: CurrentUser = Depends(get_current_user)) -> CurrentUser:
+         with db.tx() as conn:
+--- live/backend/app/main.py
++++ new/backend/app/main.py
+@@ -21,6 +21,7 @@
+ from app.modules.document_requests.router import router as requests_router
+ from app.modules.documents.router import router as documents_router
+ from app.modules.planner.router import router as planner_router
++from app.modules.platform.router import router as platform_router
+ from app.modules.users.router import router as users_router
+ from app.modules.workcenter.router import router as workcenter_router
+ 
+@@ -38,7 +39,7 @@
+     app.add_middleware(NumberIdMiddleware)  # and arrive as numbers
+     app.add_middleware(CORSMiddleware, allow_origins=s.cors_list, allow_credentials=True, allow_methods=["*"], allow_headers=["*"])
+     for r in (auth_router, users_router, clients_router, alerts_router, dashboard_router, comm_router, documents_router, requests_router,
+-              compliance_router, workcenter_router, planner_router):
++              compliance_router, workcenter_router, planner_router, platform_router):
+         app.include_router(r, prefix="/api/v1")
+ 
+     # FastAPI's own error answers also show ids as numbers
+--- live/backend/app/modules/auth/service.py
++++ new/backend/app/modules/auth/service.py
+@@ -15,8 +15,9 @@
+ 
+ def login(conn: psycopg.Connection, email: str, password: str, ip: Optional[str], ua: Optional[str]) -> Tuple[str, str]:
+     row = conn.execute(
+-        """SELECT u.user_id, u.tenant_id, u.password_hash, u.is_active, u.failed_login_attempts, u.account_locked_until, r.role_code
+-             FROM core_schema.users u JOIN core_schema.roles r ON r.role_id = u.role_id
++        """SELECT u.user_id, u.tenant_id, u.password_hash, u.is_active, u.failed_login_attempts, u.account_locked_until, r.role_code,
++                  t.is_active AND NOT t.is_deleted AS firm_active
++             FROM core_schema.users u JOIN core_schema.roles r ON r.role_id = u.role_id JOIN core_schema.tenants t ON t.tenant_id = u.tenant_id
+             WHERE lower(u.email) = lower(%s) AND NOT u.is_deleted""", (email.strip(),)).fetchone()
+     if row is None:
+         verify_password(password, "$2b$12$invalidinvalidinvalidinvalidinvalidinvalidinvalidinvali")  # timing equalisation
+@@ -26,6 +27,8 @@
+         raise HTTPException(status.HTTP_423_LOCKED, "Account temporarily locked. Try again later.")
+     if not row["is_active"]:
+         raise HTTPException(status.HTTP_403_FORBIDDEN, "Account is inactive")
++    if not row["firm_active"]:
++        raise HTTPException(status.HTTP_403_FORBIDDEN, "This firm's AuditLens account is switched off. Please contact AuditLens.")
+     if not verify_password(password, row["password_hash"]):
+         attempts = row["failed_login_attempts"] + 1
+         lock = now + timedelta(minutes=LOCK_MINUTES) if attempts >= MAX_FAILED else None
+@@ -59,6 +62,7 @@
+         """SELECT s.session_id, s.tenant_id, s.user_id, r.role_code
+              FROM core_schema.user_sessions s
+              JOIN core_schema.users u ON u.user_id = s.user_id AND u.is_active AND NOT u.is_deleted
++             JOIN core_schema.tenants t ON t.tenant_id = u.tenant_id AND t.is_active AND NOT t.is_deleted
+              JOIN core_schema.roles r ON r.role_id = u.role_id
+             WHERE s.refresh_token_hash = %s AND s.is_active AND s.revoked_at IS NULL AND s.expires_at > now()""", (h,)).fetchone()
+     if row is None:
+--- live/backend/app/modules/clients/service.py
++++ new/backend/app/modules/clients/service.py
+@@ -6,7 +6,7 @@
+ from psycopg import errors as pgerr
+ 
+ from app.core.audit import log_activity
+-from app.core.deps import CurrentUser
++from app.core.deps import CurrentUser, require_right
+ from app.modules.clients import onboarding
+ from app.modules.users import service as users_service
+ 
+@@ -74,8 +74,21 @@
+             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, f"Choose an active {name} of this firm")
+ 
+ 
++def _unique_name(conn, tenant_id, name: str, pan, client_id=None) -> None:
++    """Two clients of a firm with the same legal name (spaces and capitals ignored) must both have a PAN; the PANs then tell
++    them apart (two people can share a name). Without a PAN it is taken as the same client. The lock stops two saves at the same moment."""
++    key = " ".join(name.split()).lower()
++    conn.execute("SELECT pg_advisory_xact_lock(hashtextextended(%s, 0))", (f"client-name:{tenant_id}:{key}",))
++    other = conn.execute("""SELECT organization_id FROM core_schema.organizations WHERE tenant_id = %s AND NOT is_deleted
++                              AND lower(regexp_replace(btrim(legal_name), '[[:space:]]+', ' ', 'g')) = %s AND organization_id IS DISTINCT FROM %s AND (pan_number IS NULL OR %s::text IS NULL)""", (tenant_id, key, client_id, pan)).fetchone()
++    if other:
++        raise HTTPException(status.HTTP_409_CONFLICT, "A client with this legal name already exists. If it is a different client, enter the PAN of both.")
++
++
+ def create_client(conn: psycopg.Connection, actor: CurrentUser, d) -> Dict[str, Any]:
++    require_right(conn, actor, "clients", "create")
+     _check_people(conn, actor.tenant_id, d.assigned_admin_id, d.assigned_article_id)
++    _unique_name(conn, actor.tenant_id, d.legal_name, d.pan)
+     try:
+         org = conn.execute(
+             """INSERT INTO core_schema.organizations
+@@ -138,8 +151,11 @@
+ 
+ def update_client(conn: psycopg.Connection, actor: CurrentUser, client_id: UUID, d) -> Dict[str, Any]:
+     before = get_client(conn, actor, client_id)
++    require_right(conn, actor, "clients", "edit")
+     ch = d.model_dump(exclude_unset=True)
+     _check_people(conn, actor.tenant_id, ch.get("assigned_admin_id"), ch.get("assigned_article_id"))
++    if ch.get("legal_name"):
++        _unique_name(conn, actor.tenant_id, ch["legal_name"], ch["pan"] if "pan" in ch else before.get("pan"), client_id)
+     sets, vals = [], []
+     for k, v in ch.items():
+         if k in ("legal_name", "contact_name", "contact_email", "contact_phone", "is_active", "gst_enabled", "tds_enabled", "audit_enabled") and v is None:
+--- live/backend/app/modules/documents/service.py
++++ new/backend/app/modules/documents/service.py
+@@ -7,6 +7,7 @@
+ from fastapi import HTTPException, status
+ 
+ from app.core import db, financial_years
++from app.core.deps import require_right
+ from app.core.audit import log_activity
+ from app.core.deps import CurrentUser
+ from app.core.storage import policies, s3
+@@ -184,6 +185,8 @@
+         raise _error(status.HTTP_422_UNPROCESSABLE_ENTITY, "Unknown module, category or owner for this upload")
+     if actor.role not in policy.upload_roles:
+         raise _error(status.HTTP_403_FORBIDDEN, "You do not have permission to perform this action")
++    if d.module == "general":  # a file added on the Documents screen
++        require_right(conn, actor, "documents", "create")
+     ext = _check_file(policy, d.file_name, d.file_size_bytes)
+     client_id, owner_id = _check_owner(conn, actor, d)
+     if d.module == "profile" and client_id and actor.role == "article":
+@@ -212,6 +215,8 @@
+ def start_version(conn: psycopg.Connection, actor: CurrentUser, doc_id: UUID, d) -> Dict[str, Any]:
+     """Replacing a file adds a version. The current file stays in use until the new one has passed its checks."""
+     doc = _changeable(conn, actor, doc_id)
++    if doc["module"] == "general":
++        require_right(conn, actor, "documents", "edit")
+     if doc["upload_status"] != "available":
+         raise _error(status.HTTP_409_CONFLICT, "This document has no finished upload to replace")
+     policy = policies.POLICIES[(doc["module"], doc["category"])]
+@@ -368,6 +373,7 @@
+ 
+ def set_verified(conn: psycopg.Connection, actor: CurrentUser, doc_id: UUID, verified: bool) -> Dict[str, Any]:
+     doc = get_document(conn, actor, doc_id)
++    require_right(conn, actor, "documents", "edit")
+     if doc["upload_status"] != "available" or doc["owner_scope"] != "client":
+         raise _error(status.HTTP_409_CONFLICT, "Only finished client documents can be verified")
+     financial_years.require_open(conn, actor.tenant_id, doc.get("financial_year"))
+@@ -379,7 +385,9 @@
+ 
+ def delete_document(conn: psycopg.Connection, actor: CurrentUser, doc_id: UUID) -> None:
+     """Soft delete only (decision D15). The S3 object stays until its retention date."""
+-    _changeable(conn, actor, doc_id)
++    doc = _changeable(conn, actor, doc_id)
++    if doc["module"] not in ("communication", "profile"):  # own chat files and photos stay the person's own
++        require_right(conn, actor, "documents", "delete")
+     conn.execute("UPDATE document_schema.documents SET is_deleted = true, deleted_at = now(), updated_by = %s, updated_at = now() WHERE document_id = %s AND tenant_id = %s",
+                  (actor.id, doc_id, actor.tenant_id))
+     # a request this file answered is open again
+--- live/backend/tests/test_screens.py
++++ new/backend/tests/test_screens.py
+@@ -36,6 +36,7 @@
+         assert r.status_code == code, f"{method} {path}: {r.status_code} {r.text}"
+         return r.json() if r.content else None
+     call.tx = tx
++    call.headers = lambda who: users[who]
+     yield call
+     db.tx = real
+ 
+--- live/frontend/src/app/router.tsx
++++ new/frontend/src/app/router.tsx
+@@ -19,6 +19,7 @@
+ const AuditPage            = lazy(() => import('@/features/audit/AuditPage').then(m => ({ default: m.AuditPage })))
+ const CommunicationPage    = lazy(() => import('@/features/communication/CommunicationPage').then(m => ({ default: m.CommunicationPage })))
+ const DocumentsPage        = lazy(() => import('@/features/documents/DocumentsPage').then(m => ({ default: m.DocumentsPage })))
++const PlatformPage         = lazy(() => import('@/features/platform/PlatformPage').then(m => ({ default: m.PlatformPage })))
+ const SettingsPage         = lazy(() => import('@/features/settings/SettingsPage').then(m => ({ default: m.SettingsPage })))
+ const NotFoundPage         = lazy(() => import('@/features/error/NotFoundPage').then(m => ({ default: m.NotFoundPage })))
+ const ForbiddenPage        = lazy(() => import('@/features/error/ForbiddenPage').then(m => ({ default: m.ForbiddenPage })))
+@@ -49,7 +50,7 @@
+       {
+         element: <AppShell />,
+         children: [
+-          { index: true, element: <Lazy><DashboardPage /></Lazy> },
++          { index: true, element: <Can roles={['platform_owner']} fallback={<Lazy><DashboardPage /></Lazy>}><Navigate to="/platform" replace /></Can> },
+           { path: 'workspace', element: <Navigate to="/workcenter" replace /> },
+           {
+             path: 'workcenter',
+@@ -100,6 +101,11 @@
+           { path: 'reports', element: <Navigate to="/" replace /> },
+           { path: 'notices', element: <Navigate to="/workcenter" replace /> },
+           { path: 'settings', element: <Lazy><SettingsPage /></Lazy> },
++          {
++            path: 'platform',
++            element: <ProtectedRoute screen="platform" />,
++            children: [{ index: true, element: <Lazy><PlatformPage /></Lazy> }],
++          },
+           { path: '403', element: <Lazy><ForbiddenPage /></Lazy> },
+           { path: '*', element: <Lazy><NotFoundPage /></Lazy> },
+         ],
+--- live/frontend/src/features/clients/ClientDetailPage.tsx
++++ new/frontend/src/features/clients/ClientDetailPage.tsx
+@@ -14,6 +14,7 @@
+ import { DocEmpty, DocPrimaryTabs, DocSubTabs, StatusPill } from '@/features/documents/docsUi'
+ import { CommunicationPage } from '@/features/communication/CommunicationPage'
+ import { usePermission } from '@/shared/hooks/usePermission'
++import { PhotoPicker } from '@/shared/components/PhotoPicker'
+ import { ACCEPTED_FILES, categoryLabel, dayOf, documentsApi, errorText, requestsApi, type RequestItem } from '@/shared/api/documents'
+ import { ClientLoginDialog, RequestDocumentsDialog } from './ClientDocDialogs'
+ import { EditClientDialog } from './EditClientDialog'
+@@ -328,7 +329,7 @@
+   const navigate = useNavigate()
+   const authUser = useAuthStore(s => s.user)
+   const isClientUser = authUser?.role === 'client'
+-  const { isAdmin } = usePermission()
++  const { isAdmin, canDo } = usePermission()
+   const [editOpen, setEditOpen] = useState(false)
+   const [params, setParams] = useSearchParams()
+   const tab = (['overview', 'communication', 'documents'].includes(params.get('tab') || '')
+@@ -382,6 +383,8 @@
+               <ArrowLeft className="h-4 w-4" style={{ color: G.secondary }} />
+             </button>
+             )}
++            {/* the logo: changed by the CA, the super admin or the client's own login (the server checks the same) */}
++            <PhotoPicker kind="client" id={String(client.id)} name={client.trade_name || client.legal_name} canChange={isClientUser || (isAdmin() && canDo('clients', 'edit'))} />
+             <div className="min-w-0">
+               <div className="flex items-center gap-2 flex-wrap">
+                 <h1 className="text-lg font-bold leading-tight" style={{ color: G.primary }}>{client.legal_name}</h1>
+@@ -402,7 +405,7 @@
+               </p>
+             </div>
+           </div>
+-          {isAdmin() && <OutlineBtn onClick={() => setEditOpen(true)}><Pencil className="h-3.5 w-3.5" />Edit</OutlineBtn>}
++          {isAdmin() && canDo('clients', 'edit') && <OutlineBtn onClick={() => setEditOpen(true)}><Pencil className="h-3.5 w-3.5" />Edit</OutlineBtn>}
+         </div>
+         {editOpen && <EditClientDialog client={client} onClose={() => setEditOpen(false)} />}
+ 
+--- live/frontend/src/features/clients/ClientOnboardPage.tsx
++++ new/frontend/src/features/clients/ClientOnboardPage.tsx
+@@ -893,6 +893,7 @@
+ 
+   async function handleNext() {
+     if (step === 7) {
++      if (saving) return  // a second click while the client is being saved adds nothing
+       if (!validateAllRequired()) {
+         toast.error('Complete and validate all required forms before submitting')
+         return
+@@ -2373,16 +2374,18 @@
+             <button
+               type="button"
+               onClick={handleNext}
++              disabled={saving}
++              aria-busy={saving}
+               style={{
+-                display: 'flex', alignItems: 'center', gap: 6,
++                display: 'flex', alignItems: 'center', gap: 6, opacity: saving ? 0.6 : 1,
+                 padding: '9px 24px', borderRadius: 8,
+                 border: 'none', background: G.accent,
+                 color: G.white, fontSize: 14, fontWeight: 600,
+-                cursor: 'pointer', fontFamily: 'Inter, sans-serif',
++                cursor: saving ? 'wait' : 'pointer', fontFamily: 'Inter, sans-serif',
+               }}
+             >
+               {step === 7 ? (
+-                <><Check size={15} /> Add Client</>
++                <><Check size={15} /> {saving ? 'Saving…' : 'Add Client'}</>
+               ) : (
+                 <>Next <ChevronRight size={16} /></>
+               )}
+--- live/frontend/src/features/clients/ClientsPage.tsx
++++ new/frontend/src/features/clients/ClientsPage.tsx
+@@ -7,6 +7,8 @@
+ import { complianceApi } from '@/shared/api/compliance'
+ import type { Client } from '@/shared/types'
+ import { Can } from '@/shared/components/Can'
++import { usePermission } from '@/shared/hooks/usePermission'
++import { ImportClientsDialog } from './ImportClientsDialog'
+ import { G, GrayKpi, PageHeader, DarkBtn, TabBar } from '@/shared/components/GrayKpi'
+ 
+ const CLIENT_TEMPLATES = [
+@@ -24,7 +26,7 @@
+     desc: 'Import multiple clients at once',
+     filename: 'Client_Bulk_Import_Template.csv',
+     headers: [
+-      'Legal Name', 'Trade Name', 'PAN', 'GSTIN', 'Contact Email', 'Contact Phone',
++      'Legal Name', 'Trade Name', 'PAN', 'GSTIN', 'Contact Name', 'Contact Email', 'Contact Phone',
+       'State', 'GST Enabled', 'TDS Enabled', 'Audit Enabled',
+     ],
+   },
+@@ -121,6 +123,8 @@
+   const [search, setSearch] = useState('')
+   const [filter, setFilter] = useState<'all' | 'active' | 'inactive'>('active')
+   const [templateMenuOpen, setTemplateMenuOpen] = useState(false)
++  const [importing, setImporting] = useState(false)
++  const { canDo } = usePermission()
+ 
+   const { data: clients = [], isLoading } = useQuery({ queryKey: ['clients'], queryFn: () => clientsApi.list().then(r => r.data) })
+   const { data: health } = useQuery({ queryKey: ['compliance-health'], queryFn: complianceApi.health })
+@@ -137,9 +141,12 @@
+     <div className="p-4 md:p-6 w-full min-h-full" style={{ background: G.canvas }}>
+       <PageHeader title="Client Management" sub={`${(clients as Client[]).filter(c => c.is_active).length} active clients`}>
+         <Can roles={['super_admin', 'admin']}>
++        {canDo('clients', 'create') && <>
+         <DarkBtn onClick={() => navigate('/clients/new')}><Plus className="h-3.5 w-3.5" />Onboard Client</DarkBtn>
+-        <DarkBtn onClick={() => toast.info('Importing clients from a file is not built yet. Please use Onboard Client.')}><Plus className="h-3.5 w-3.5" />Import Client Template</DarkBtn>
++        <DarkBtn onClick={() => setImporting(true)}><Plus className="h-3.5 w-3.5" />Import Client Template</DarkBtn>
++        </>}
+         </Can>
++        {importing && <ImportClientsDialog onClose={() => setImporting(false)} />}
+         <div className="relative">
+           <button
+             onClick={() => setTemplateMenuOpen(o => !o)}
+--- live/frontend/src/features/documents/DocumentsPage.tsx
++++ new/frontend/src/features/documents/DocumentsPage.tsx
+@@ -1,7 +1,7 @@
+ import { useMemo, useRef, useState } from 'react'
+ import { useQuery, useQueryClient } from '@tanstack/react-query'
+ import {
+-  Upload, FileText, Share2, Eye, Sparkles, Printer, X,
++  Upload, FileText, Share2, Eye, Printer, X,
+   Inbox, Send, ClipboardList, LayoutTemplate, Download,
+ } from 'lucide-react'
+ import { toast } from 'sonner'
+@@ -57,6 +57,7 @@
+ 
+ function FirmDocumentsPage() {
+   const qc = useQueryClient()
++  const { canDo } = usePermission()
+   const [tab, setTab] = useState<MainTab>('received')
+   const [search, setSearch] = useState('')
+   const [client, setClient] = useState('all')
+@@ -67,7 +68,6 @@
+   const [share, setShare] = useState<DocumentRow[] | null>(null)
+   const [uploadOpen, setUploadOpen] = useState(false)
+   const [preview, setPreview] = useState<FilePreview | null>(null)
+-  const [generating, setGenerating] = useState<string | null>(null)
+   const [shareTpl, setShareTpl] = useState<{ name: string; file?: string; kind?: string } | null>(null)
+   const [templateCategory, setTemplateCategory] = useState('all')
+   const iframeRef = useRef<HTMLIFrameElement>(null)
+@@ -111,26 +111,26 @@
+     setShare(picked)
+   }
+ 
+-  async function toggleVerified(d: DocumentRow) {
++  async function remove(d: DocumentRow) {
++    if (!window.confirm(`Delete “${d.original_file_name}”? It is taken off the lists; the stored file is kept for the records.`)) return
+     try {
+-      await documentsApi.setVerified(d.id, !d.is_verified)
++      await documentsApi.remove(d.id)
++      setSelected(s => s.filter(x => x !== d.id))
+       qc.invalidateQueries({ queryKey: ['documents'] })
++      toast.success('Document deleted')
+     } catch (err) {
+       toast.error(errorText(err))
+     }
+   }
+ 
+-  async function generateTemplate(id: string, name: string) {
+-    setGenerating(id)
+-    await new Promise(r => setTimeout(r, 900))
+-    setGenerating(null)
+-    setPreview({
+-      title: name,
+-      demo: true,
+-      kind: 'text',
+-      body: `DEMO DOCUMENT — not stored on the server.\n\nTemplate: ${name}\nFirm: AuditLens Demo CA Firm\nGenerated in the browser for preview only.\n\nThis is a representative draft for internal CA-firm operations. It is not an official or legally approved form.`,
+-    })
+-    toast.info('Simulated generation complete — no file was stored.')
++  async function toggleVerified(d: DocumentRow) {
++    if (!canDo('documents', 'edit')) { toast.error('You do not have the right to change documents.'); return }
++    try {
++      await documentsApi.setVerified(d.id, !d.is_verified)
++      qc.invalidateQueries({ queryKey: ['documents'] })
++    } catch (err) {
++      toast.error(errorText(err))
++    }
+   }
+ 
+   function printPreview() {
+@@ -164,9 +164,9 @@
+             <h1 className="text-lg font-bold leading-tight" style={{ color: G.primary }}>Documents</h1>
+             <p className="text-[11px] mt-0.5" style={{ color: G.secondary }}>Inbox, outbound, checklists, and templates</p>
+           </div>
+-          <DarkBtn className="!text-xs !py-1.5 shrink-0" onClick={() => setUploadOpen(true)}>
++          {canDo('documents', 'create') && <DarkBtn className="!text-xs !py-1.5 shrink-0" onClick={() => setUploadOpen(true)}>
+             <Upload className="h-3.5 w-3.5" />Upload
+-          </DarkBtn>
++          </DarkBtn>}
+         </div>
+         <DocPrimaryTabs
+           active={tab}
+@@ -260,10 +260,18 @@
+                         </button>
+                       </td>
+                       <td className={td}>
+-                        <button type="button" className="text-xs font-semibold" style={{ color: G.brand }}
+-                          onClick={() => download(d.id)}>
+-                          Download
+-                        </button>
++                        <div className="flex items-center gap-3">
++                          <button type="button" className="text-xs font-semibold" style={{ color: G.brand }}
++                            onClick={() => download(d.id)}>
++                            Download
++                          </button>
++                          {canDo('documents', 'delete') && (
++                            <button type="button" className="text-xs font-semibold" style={{ color: '#B91C1C' }}
++                              onClick={() => remove(d)} aria-label={`Delete ${d.original_file_name}`}>
++                              Delete
++                            </button>
++                          )}
++                        </div>
+                       </td>
+                     </tr>
+                   ))}
+@@ -367,11 +375,6 @@
+                         <Share2 className="h-3.5 w-3.5" />Share
+                       </OutlineBtn>
+                     )}
+-                    {!t.file && (
+-                      <DarkBtn className="!text-xs !py-1.5" onClick={() => { if (!generating) generateTemplate(t.id, t.name) }}>
+-                        <Sparkles className="h-3.5 w-3.5" />{generating === t.id ? 'Generating…' : 'Generate'}
+-                      </DarkBtn>
+-                    )}
+                   </div>
+                 </div>
+               ))}
+--- live/frontend/src/features/users/EditUserDialog.tsx
++++ new/frontend/src/features/users/EditUserDialog.tsx
+@@ -7,6 +7,7 @@
+ import { G } from '@/shared/components/GrayKpi'
+ import { usersApi } from '@/shared/api/users'
+ import { useOnce } from '@/shared/hooks/useOnce'
++import { PhotoPicker } from '@/shared/components/PhotoPicker'
+ import { errorText } from '@/shared/api/documents'
+ import type { User, UserRole } from '@/shared/types'
+ 
+@@ -38,6 +39,9 @@
+     <Modal open onOpenChange={o => { if (!o && !save.isPending) onClose() }} title={own ? 'My profile' : 'Edit user'} size="sm">
+       <form className="space-y-3" onSubmit={e => { e.preventDefault(); once(() => save.mutateAsync()) }}>
+         <p className="text-xs" style={{ color: G.secondary }}>{user.code} · {user.email}</p>
++        {own && (user.role === 'client'
++          ? user.client_id && <PhotoPicker kind="client" id={user.client_id} name={user.full_name} canChange />
++          : <PhotoPicker kind="user" id={user.id} name={user.full_name} canChange />)}
+         <Input label="Full name" required value={f.full_name} onChange={e => setF(o => ({ ...o, full_name: e.target.value }))} />
+         <Input label="Phone" type="tel" maxLength={20} value={f.phone} onChange={e => setF(o => ({ ...o, phone: e.target.value }))} />
+         {!own && (
+--- live/frontend/src/layouts/AppShell.tsx
++++ new/frontend/src/layouts/AppShell.tsx
+@@ -16,6 +16,7 @@
+     queryKey: ['alerts', 'unread'],
+     queryFn: () => alertsApi.list(true).then((r) => r.data),
+     refetchInterval: 60_000,
++    enabled: Boolean(user) && user?.role !== 'platform_owner',  // the platform owner has no firm alerts
+   })
+ 
+   // A changed name, role or permission is seen without signing in again
+--- live/frontend/src/layouts/Sidebar.tsx
++++ new/frontend/src/layouts/Sidebar.tsx
+@@ -2,7 +2,7 @@
+ import {
+   LayoutDashboard, Users, Briefcase, MessageSquare,
+   FileText, ReceiptText, Scale, Settings, FolderOpen,
+-  ChevronLeft, ChevronRight, Cpu,
++  ChevronLeft, ChevronRight, Cpu, Building2,
+ } from 'lucide-react'
+ import { cn } from '@/shared/components/cn'
+ import { usePermission } from '@/shared/hooks/usePermission'
+@@ -29,7 +29,9 @@
+ export function Sidebar({ collapsed, onToggle }: SidebarProps) {
+   const { canAccess, isClient } = usePermission()
+   const user = useAuthStore(s => s.user)
+-  const items = isClient() && user?.client_id
++  const items = user?.role === 'platform_owner'
++    ? [{ to: '/platform', label: 'Platform', icon: Building2, screen: 'platform', group: 'overview', end: false }]
++    : isClient() && user?.client_id
+     ? [
+         { to: `/clients/${user.client_id}`, label: 'Overview', icon: LayoutDashboard, screen: 'clients', group: 'overview', end: true },
+         { to: '/communication', label: 'Communication', icon: MessageSquare, screen: 'communication', group: 'overview' },
+--- live/frontend/src/layouts/TopBar.tsx
++++ new/frontend/src/layouts/TopBar.tsx
+@@ -5,7 +5,7 @@
+   ChevronDown, LogOut, Settings, KeyRound,
+ } from 'lucide-react'
+ import { useNavigate } from 'react-router-dom'
+-import { useState } from 'react'
++import { useEffect, useState } from 'react'
+ import { useQuery, useQueryClient } from '@tanstack/react-query'
+ import { format } from 'date-fns'
+ import { useAuthStore } from '@/shared/hooks/useAuthStore'
+@@ -15,6 +15,8 @@
+ import { useMobileMenuStore } from './MobileNav'
+ import { ChangePassword } from './ChangePassword'
+ import { EditUserDialog } from '@/features/users/EditUserDialog'
++import { SearchDialog } from './SearchDialog'
++import { usePhoto } from '@/shared/hooks/usePhoto'
+ import { authApi } from '@/shared/api/auth'
+ import { toast } from 'sonner'
+ import { cn } from '@/shared/components/cn'
+@@ -59,9 +61,17 @@
+   const [profileOpen, setProfileOpen] = useState(false)
+   const [changingPassword, setChangingPassword] = useState(false)
+   const [editingProfile, setEditingProfile] = useState(false)
++  const [searching, setSearching] = useState(false)
++  const photo = usePhoto('user', user?.role === 'client' || user?.role === 'platform_owner' ? null : user?.id)  // the platform owner has no firm files
++  useEffect(() => {  // Ctrl+K or ⌘K opens the search
++    const key = (e: KeyboardEvent) => { if (useAuthStore.getState().user?.role === 'platform_owner') return; if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); setSearching(true) } }
++    window.addEventListener('keydown', key)
++    return () => window.removeEventListener('keydown', key)
++  }, [])
+   const [notifOpen, setNotifOpen] = useState(false)
+   const qc = useQueryClient()
+-  const staff = !!user && !isClient()
++  const owner = user?.role === 'platform_owner'
++  const staff = !!user && !isClient() && !owner
+   const { data: calEvents = [] } = useQuery({ queryKey: ['events'], queryFn: plannerApi.events, enabled: staff })
+   const { data: requests = [] } = useQuery({ queryKey: ['approvals'], queryFn: plannerApi.approvals, enabled: staff })
+   const pendingReq = requests.filter(r => r.can_decide)
+@@ -71,7 +81,7 @@
+   const readAll = () => alertsApi.markAllRead().then(() => qc.invalidateQueries({ queryKey: ['alerts'] })).catch(() => toast.error('Could not mark the alerts as read'))
+ 
+   const actions = isClient() ? [] : isSuperAdmin() ? SA_ACTIONS : isAdmin() ? ADMIN_ACTIONS : ARTICLE_ACTIONS
+-  const roleName = user?.role === 'super_admin' ? 'Super Admin' : user?.role === 'admin' ? 'Admin CA' : user?.role === 'client' ? 'Client' : 'Article'
++  const roleName = owner ? 'Platform Owner' : user?.role === 'super_admin' ? 'Super Admin' : user?.role === 'admin' ? 'Admin CA' : user?.role === 'client' ? 'Client' : 'Article'
+ 
+   const now = new Date()
+   const hour = now.getHours()
+@@ -125,8 +135,8 @@
+ 
+         {/* Search — desktop, moved to right */}
+         <button
+-          className="hidden lg:flex items-center gap-2 h-8 w-48 rounded-xl border border-neutral-200 bg-neutral-50 px-3 text-xs text-neutral-400 hover:border-neutral-300 hover:bg-white transition-all"
+-          onClick={() => toast.info('Search coming soon')}
++          className={`${owner ? 'hidden' : 'hidden lg:flex'} items-center gap-2 h-8 w-48 rounded-xl border border-neutral-200 bg-neutral-50 px-3 text-xs text-neutral-400 hover:border-neutral-300 hover:bg-white transition-all`}
++          onClick={() => setSearching(true)}
+         >
+           <Search className="h-3.5 w-3.5 shrink-0 text-neutral-400" />
+           <span>Search…</span>
+@@ -134,7 +144,7 @@
+         </button>
+ 
+         {/* Quick Actions dropdown */}
+-        {!isClient() && (
++        {staff && (
+         <div className="relative hidden sm:block">
+           <button
+             onClick={() => setQuickOpen(o => !o)}
+@@ -189,7 +199,7 @@
+         </button>
+ 
+         {/* Notifications */}
+-        <div className="relative">
++        <div className={owner ? 'hidden' : 'relative'}>
+         <button
+           className="relative flex h-8 w-8 items-center justify-center rounded-xl text-neutral-500 hover:bg-neutral-100 hover:text-neutral-700 transition-colors"
+           onClick={() => setNotifOpen(o => !o)}
+@@ -251,7 +261,9 @@
+                 className="flex h-7 w-7 items-center justify-center rounded-lg text-white text-[10px] font-black shadow-sm"
+                 style={{ background: 'var(--color-sidebar)' }}
+               >
+-                {user.full_name.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase()}
++                {photo
++                  ? <img src={photo} alt="" className="h-7 w-7 rounded-lg object-cover" />
++                  : user.full_name.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase()}
+               </div>
+               <div className="hidden sm:block leading-none text-left">
+                 <p className="text-xs font-semibold text-neutral-800 leading-tight">{user.full_name.split(' ')[0]}</p>
+@@ -283,13 +295,15 @@
+ 
+                   {/* Menu items */}
+                   <div className="py-1">
+-                    <button
+-                      className="flex w-full items-center gap-3 px-4 py-2.5 text-sm text-neutral-600 hover:bg-neutral-50 transition-colors"
+-                      onClick={() => { setEditingProfile(true); setProfileOpen(false) }}
+-                    >
+-                      <Users className="h-4 w-4 text-neutral-400" />
+-                      My profile
+-                    </button>
++                    {!owner && (
++                      <button
++                        className="flex w-full items-center gap-3 px-4 py-2.5 text-sm text-neutral-600 hover:bg-neutral-50 transition-colors"
++                        onClick={() => { setEditingProfile(true); setProfileOpen(false) }}
++                      >
++                        <Users className="h-4 w-4 text-neutral-400" />
++                        My profile
++                      </button>
++                    )}
+                     {(isSuperAdmin() || isAdmin()) && (
+                     <button
+                       className="flex w-full items-center gap-3 px-4 py-2.5 text-sm text-neutral-600 hover:bg-neutral-50 transition-colors"
+@@ -329,6 +343,7 @@
+         )}
+       </div>
+       {editingProfile && user && <EditUserDialog user={user} own onClose={() => setEditingProfile(false)} />}
++      {searching && <SearchDialog onClose={() => setSearching(false)} />}
+       {changingPassword && <ChangePassword onClose={() => setChangingPassword(false)} />}
+     </header>
+   )
+--- live/frontend/src/shared/api/documents.ts
++++ new/frontend/src/shared/api/documents.ts
+@@ -10,6 +10,8 @@
+   id: string
+   owner_scope: 'client' | 'staff' | 'firm'
+   client_id?: string
++  /** For a staff photo or staff file: the person it belongs to. */
++  owner_user_id?: string
+   client_name?: string
+   module: string
+   category: string
+@@ -61,7 +63,7 @@
+   /** The firm's own years, newest first. */
+   years: () => api.get<FinancialYear[]>('/documents/financial-years').then(r => r.data),
+ 
+-  list: (params: { client_id?: string } = {}) => api.get<DocumentRow[]>('/documents', { params }).then(r => r.data),
++  list: (params: { client_id?: string; module?: string } = {}) => api.get<DocumentRow[]>('/documents', { params }).then(r => r.data),
+ 
+   upload: async (file: File, target: UploadTarget) => {
+     const { data } = await api.post<UploadTicket>('/documents/uploads', { ...target, file_name: file.name, file_size_bytes: file.size })
+@@ -74,6 +76,12 @@
+     return sendAndFinish(data, file)
+   },
+ 
++  /** Taken off the lists; the stored file is kept (soft delete). */
++  remove: (id: string) => api.delete(`/documents/${id}`),
++
++  /** A short-lived private link, e.g. for showing a photo. */
++  link: (id: string) => api.get<{ url: string }>(`/documents/${id}/download-url`).then(r => r.data.url),
++
+   setVerified: (id: string, verified: boolean) => api.put<DocumentRow>(`/documents/${id}/verified`, { verified }).then(r => r.data),
+ 
+   download: async (id: string) => {
+--- live/frontend/src/shared/hooks/usePermission.ts
++++ new/frontend/src/shared/hooks/usePermission.ts
+@@ -18,6 +18,8 @@
+ 
+ /** What a role may open when nothing else is set for the person. */
+ export function roleScreens(role: UserRole): string[] {
++  // Platform owner (Superior Admin): firms, billing and logs only; never the data inside a firm
++  if (role === 'platform_owner') return ['platform']
+   // Super Admin: firm management only
+   if (role === 'super_admin') return ['dashboard', 'workspace', 'clients', 'users', 'notices', 'communication', 'documents', 'calendar', 'reports', 'subscription']
+   if (role === 'admin') return ['dashboard', 'workspace', 'clients', 'tasks', 'gst', 'tds', 'audit', 'users', 'communication', 'documents', 'calendar', 'reports', 'notices']
+@@ -37,6 +39,7 @@
+   const isAdmin = () => hasRole('admin', 'super_admin')
+   const isArticle = () => hasRole('article')
+   const isClient = () => hasRole('client')
++  const isPlatformOwner = () => hasRole('platform_owner')
+ 
+   const canAccess = (screen: string): boolean => {
+     if (!user) return false
+@@ -46,5 +49,13 @@
+     return roleScreens(user.role).includes(screen)
+   }
+ 
+-  return { user, hasRole, isSuperAdmin, isAdmin, isArticle, isClient, canAccess }
++  /** Add, change or delete on a screen. Only a tick taken away in User Management > Permissions limits it; the server checks the same. */
++  const canDo = (screen: string, action: 'create' | 'edit' | 'delete'): boolean => {
++    if (!user) return false
++    if (user.role === 'super_admin') return true
++    const override = user.permissions?.find((p) => p.screen === screen)
++    return override ? Boolean(override[`can_${action}`]) : true
++  }
++
++  return { user, hasRole, isSuperAdmin, isAdmin, isArticle, isClient, isPlatformOwner, canAccess, canDo }
+ }
+--- live/frontend/src/shared/types/index.ts
++++ new/frontend/src/shared/types/index.ts
+@@ -1,4 +1,4 @@
+-export type UserRole = 'super_admin' | 'admin' | 'article' | 'client'
++export type UserRole = 'super_admin' | 'admin' | 'article' | 'client' | 'platform_owner'
+ 
+ export interface User {
+   id: string
+--- live/backend/app/modules/platform/schemas.py
++++ new/backend/app/modules/platform/schemas.py
+@@ -0,0 +1,70 @@
++from datetime import date
++from typing import Optional
++
++from pydantic import BaseModel, Field, field_validator
++
++PLANS = ("starter", "professional", "enterprise")
++
++
++class FirmCreate(BaseModel):
++    code: str = Field(pattern=r"^[A-Z][A-Z0-9]{1,19}$")              # short firm code, e.g. LOTUS
++    name: str = Field(min_length=2, max_length=255)
++    email: str = Field(min_length=3, max_length=255)
++    mobile: str = Field(pattern=r"^[0-9+ ]{10,15}$")
++    gstin: Optional[str] = Field(default=None, pattern=r"^[0-9]{2}[A-Z0-9]{13}$")
++    pan: Optional[str] = Field(default=None, pattern=r"^[A-Z]{5}[0-9]{4}[A-Z]$")
++    plan: str = "professional"
++    max_users: int = Field(default=25, ge=1, le=10000)
++    max_clients: int = Field(default=100, ge=1, le=100000)
++    storage_limit_gb: int = Field(default=50, ge=1, le=100000)
++    amount: float = Field(default=0, ge=0)
++    # the firm's first Super Admin
++    admin_name: str = Field(min_length=2, max_length=255)
++    admin_email: str = Field(min_length=3, max_length=255)
++    admin_mobile: Optional[str] = Field(default=None, pattern=r"^[0-9+ ]{10,15}$")
++    admin_password: str = Field(min_length=8, max_length=128)
++
++    @field_validator("code", "gstin", "pan", mode="before")
++    @classmethod
++    def upper(cls, v):
++        return v.strip().upper() if isinstance(v, str) and v.strip() else None if v == "" else v
++
++    @field_validator("plan")
++    @classmethod
++    def known_plan(cls, v):
++        if v not in PLANS:
++            raise ValueError(f"Choose one of: {', '.join(PLANS)}")
++        return v
++
++
++class FirmUpdate(BaseModel):
++    name: Optional[str] = Field(default=None, min_length=2, max_length=255)
++    email: Optional[str] = Field(default=None, min_length=3, max_length=255)
++    mobile: Optional[str] = Field(default=None, pattern=r"^[0-9+ ]{10,15}$")
++    is_active: Optional[bool] = None
++    max_users: Optional[int] = Field(default=None, ge=1, le=10000)
++    storage_limit_gb: Optional[int] = Field(default=None, ge=1, le=100000)
++
++
++class SubscriptionUpdate(BaseModel):
++    plan: Optional[str] = None
++    status: Optional[str] = Field(default=None, pattern=r"^(active|suspended|expired|cancelled)$")
++    expiry_date: Optional[date] = None
++    max_users: Optional[int] = Field(default=None, ge=1, le=10000)
++    max_clients: Optional[int] = Field(default=None, ge=1, le=100000)
++    amount_paid: Optional[float] = Field(default=None, ge=0)
++
++    @field_validator("plan")
++    @classmethod
++    def known_plan(cls, v):
++        if v is not None and v not in PLANS:
++            raise ValueError(f"Choose one of: {', '.join(PLANS)}")
++        return v
++
++
++class PasswordReset(BaseModel):
++    new_password: str = Field(min_length=8, max_length=128)
++
++
++class UserSwitch(BaseModel):
++    is_active: bool
+--- live/backend/app/modules/platform/service.py
++++ new/backend/app/modules/platform/service.py
+@@ -0,0 +1,193 @@
++"""The platform owner ("Superior Admin"): adds firms with their first Super Admin, switches firms and people on or off,
++resets passwords, keeps the billing and reads the logs of every firm. The owner belongs to the firm PLATFORM, which is
++not a CA firm: it never appears in these lists and has no clients, years or files."""
++from datetime import date, timedelta
++from typing import Any, Dict, List, Optional
++from uuid import UUID
++
++import psycopg
++from fastapi import HTTPException, status
++from psycopg import errors as pgerr
++
++from app.core import financial_years
++from app.core.audit import log_activity
++from app.core.deps import CurrentUser
++from app.core.security import hash_password
++
++PLATFORM = "PLATFORM"
++ROLE = "platform_owner"
++
++_FIRM_SQL = """
++SELECT t.tenant_id AS id, t.tenant_code AS code, t.company_name AS name, t.company_email AS email, t.company_mobile AS mobile,
++       t.gstin, t.pan_number AS pan, t.subscription_plan AS plan, t.max_users, t.storage_limit_gb, t.is_active, t.created_at,
++       (SELECT count(*) FROM core_schema.users u WHERE u.tenant_id = t.tenant_id AND NOT u.is_deleted) AS users,
++       (SELECT count(*) FROM core_schema.users u WHERE u.tenant_id = t.tenant_id AND NOT u.is_deleted AND u.is_active) AS active_users,
++       (SELECT count(*) FROM core_schema.organizations o WHERE o.tenant_id = t.tenant_id AND NOT o.is_deleted) AS clients,
++       (SELECT count(*) FROM document_schema.documents d WHERE d.tenant_id = t.tenant_id AND NOT d.is_deleted) AS documents,
++       (SELECT coalesce(sum(v.file_size_bytes), 0) FROM document_schema.document_versions v WHERE v.tenant_id = t.tenant_id) AS stored_bytes,
++       (SELECT y.year_code FROM core_schema.financial_years y WHERE y.tenant_id = t.tenant_id AND y.is_current) AS current_year,
++       (SELECT max(u.last_login_at) FROM core_schema.users u WHERE u.tenant_id = t.tenant_id) AS last_login,
++       (SELECT s.subscription_status FROM billing_schema.subscriptions s WHERE s.tenant_id = t.tenant_id AND NOT coalesce(s.is_deleted, false)
++         ORDER BY s.expiry_date DESC LIMIT 1) AS subscription_status,
++       (SELECT s.expiry_date FROM billing_schema.subscriptions s WHERE s.tenant_id = t.tenant_id AND NOT coalesce(s.is_deleted, false)
++         ORDER BY s.expiry_date DESC LIMIT 1) AS subscription_expiry
++  FROM core_schema.tenants t
++ WHERE t.tenant_code <> 'PLATFORM' AND NOT t.is_deleted
++"""
++
++
++def _firm(conn, firm_id: UUID) -> Dict[str, Any]:
++    row = conn.execute(_FIRM_SQL + " AND t.tenant_id = %s", (firm_id,)).fetchone()
++    if row is None:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Firm not found")
++    return row
++
++
++def list_firms(conn) -> List[Dict[str, Any]]:
++    return conn.execute(_FIRM_SQL + " ORDER BY t.company_name").fetchall()
++
++
++def create_firm(conn, actor: CurrentUser, d) -> Dict[str, Any]:
++    """The firm, its current and previous financial year, its first Super Admin and a one-year subscription, in one transaction."""
++    today = financial_years.today()
++    start = today.year - (today.month < 4)  # the financial year that is running now
++    try:
++        firm = conn.execute(
++            """INSERT INTO core_schema.tenants (tenant_code, company_name, company_email, company_mobile, gstin, pan_number,
++                                                subscription_plan, max_users, storage_limit_gb, is_active, created_by)
++               VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s,true,%s) RETURNING tenant_id""",
++            (d.code, d.name.strip(), d.email.strip().lower(), d.mobile.strip(), d.gstin, d.pan, d.plan, d.max_users, d.storage_limit_gb, actor.id)).fetchone()
++    except pgerr.UniqueViolation as e:
++        what = {"uq_tenants_tenant_code": "firm code", "uq_tenants_company_email": "firm e-mail", "uq_tenants_gstin": "GSTIN",
++                "uq_tenants_pan_number": "PAN"}.get(e.diag.constraint_name or "", "detail")
++        raise HTTPException(status.HTTP_409_CONFLICT, f"Another firm already uses this {what}")
++    fid = firm["tenant_id"]
++    conn.execute("""INSERT INTO core_schema.financial_years (tenant_id, year_code, starts_on, ends_on, is_current)
++                    SELECT %s, n || '-' || lpad(((n + 1) %% 100)::text, 2, '0'), make_date(n, 4, 1), make_date(n + 1, 3, 31), n = %s
++                      FROM generate_series(%s::int, %s::int) n""", (fid, start, start - 1, start))
++    first, _, last = d.admin_name.strip().partition(" ")
++    try:
++        admin = conn.execute(
++            """INSERT INTO core_schema.users (tenant_id, role_id, first_name, last_name, full_name, email, mobile, password_hash, password_changed_at,
++                                              failed_login_attempts, email_verified, mobile_verified, mfa_enabled, is_active, created_by)
++               VALUES (%s, (SELECT role_id FROM core_schema.roles WHERE role_code = 'super_admin'), %s,%s,%s,%s,%s,%s, now(), 0, false, false, false, true, %s)
++               RETURNING user_id""",
++            (fid, first, last or None, d.admin_name.strip(), d.admin_email.strip().lower(), d.admin_mobile, hash_password(d.admin_password), actor.id)).fetchone()
++    except pgerr.UniqueViolation:
++        raise HTTPException(status.HTTP_409_CONFLICT, "A user with this e-mail or mobile already exists")
++    year_end = date(start + 1, 3, 31)
++    conn.execute(
++        """INSERT INTO billing_schema.subscriptions (tenant_id, subscription_code, plan_name, plan_type, purchased_units, used_units, max_organizations,
++                                                     max_users, storage_limit_gb, billing_frequency, start_date, expiry_date, renewal_date,
++                                                     subscription_status, amount_paid, currency_code, auto_renewal, created_by)
++           VALUES (%s,%s,%s,%s,%s,1,%s,%s,%s,'annual',%s,%s,%s,'active',%s,'INR',false,%s)""",
++        (fid, f"SUB-{d.code}-{start}", d.plan.capitalize(), d.plan, d.max_users, d.max_clients, d.max_users, d.storage_limit_gb, today, year_end,
++         year_end + timedelta(days=1), d.amount, actor.id))
++    log_activity(conn, actor.tenant_id, actor.id, "tenant", fid, "create", None, {"code": d.code, "name": d.name, "super_admin": d.admin_email})
++    out = _firm(conn, fid)
++    out["super_admin_id"] = admin["user_id"]
++    return out
++
++
++def update_firm(conn, actor: CurrentUser, firm_id: UUID, d) -> Dict[str, Any]:
++    before = _firm(conn, firm_id)
++    ch = {k: v for k, v in d.model_dump(exclude_unset=True).items() if v is not None}
++    cols = {"name": "company_name", "email": "company_email", "mobile": "company_mobile", "is_active": "is_active", "max_users": "max_users",
++            "storage_limit_gb": "storage_limit_gb"}
++    if ch:
++        try:
++            conn.execute(f"UPDATE core_schema.tenants SET {', '.join(f'{cols[k]} = %s' for k in ch)}, updated_by = %s, updated_at = now(), row_version = row_version + 1 "
++                         "WHERE tenant_id = %s", [*ch.values(), actor.id, firm_id])
++        except pgerr.UniqueViolation:
++            raise HTTPException(status.HTTP_409_CONFLICT, "Another firm already uses this e-mail")
++        if ch.get("is_active") is False:  # everybody of a switched-off firm is signed out at once
++            conn.execute("""UPDATE core_schema.user_sessions SET is_active = false, revoked_at = now()
++                             WHERE tenant_id = %s AND revoked_at IS NULL""", (firm_id,))
++        log_activity(conn, actor.tenant_id, actor.id, "tenant", firm_id, "status_change" if set(ch) == {"is_active"} else "update", {k: before.get(k) for k in ch}, ch)
++    return _firm(conn, firm_id)
++
++
++def firm_users(conn, firm_id: UUID) -> List[Dict[str, Any]]:
++    _firm(conn, firm_id)
++    return conn.execute(
++        """SELECT u.user_id AS id, u.employee_code AS code, u.full_name, u.email, u.mobile AS phone, r.role_code AS role, u.is_active,
++                  u.last_login_at AS last_login, u.failed_login_attempts AS failed_logins,
++                  (u.account_locked_until IS NOT NULL AND u.account_locked_until > now()) AS locked
++             FROM core_schema.users u JOIN core_schema.roles r USING (role_id)
++            WHERE u.tenant_id = %s AND NOT u.is_deleted ORDER BY r.role_code, u.full_name""", (firm_id,)).fetchall()
++
++
++def _firm_user(conn, user_id: UUID) -> Dict[str, Any]:
++    u = conn.execute("""SELECT u.user_id, u.tenant_id, u.full_name, u.is_active, t.tenant_code FROM core_schema.users u
++                          JOIN core_schema.tenants t USING (tenant_id) WHERE u.user_id = %s AND NOT u.is_deleted FOR UPDATE OF u""", (user_id,)).fetchone()
++    if u is None or u["tenant_code"] == PLATFORM:  # the owner's own login is changed with "Change password"
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "User not found")
++    return u
++
++
++def reset_password(conn, actor: CurrentUser, user_id: UUID, new_password: str) -> None:
++    """Sets a new password, unlocks the login and signs the person out everywhere."""
++    u = _firm_user(conn, user_id)
++    conn.execute("""UPDATE core_schema.users SET password_hash = %s, password_changed_at = now(), failed_login_attempts = 0, account_locked_until = NULL,
++                           updated_by = %s, updated_at = now(), row_version = row_version + 1 WHERE user_id = %s""", (hash_password(new_password), actor.id, user_id))
++    conn.execute("UPDATE core_schema.user_sessions SET is_active = false, revoked_at = now() WHERE user_id = %s AND revoked_at IS NULL", (user_id,))
++    log_activity(conn, actor.tenant_id, actor.id, "user", user_id, "update", None, {"password": "reset by the platform owner", "firm": u["tenant_code"], "user": u["full_name"]})
++
++
++def switch_user(conn, actor: CurrentUser, user_id: UUID, active: bool) -> None:
++    u = _firm_user(conn, user_id)
++    conn.execute("UPDATE core_schema.users SET is_active = %s, updated_by = %s, updated_at = now(), row_version = row_version + 1 WHERE user_id = %s",
++                 (active, actor.id, user_id))
++    if not active:
++        conn.execute("UPDATE core_schema.user_sessions SET is_active = false, revoked_at = now() WHERE user_id = %s AND revoked_at IS NULL", (user_id,))
++    log_activity(conn, actor.tenant_id, actor.id, "user", user_id, "update", {"is_active": u["is_active"]}, {"is_active": active, "firm": u["tenant_code"]})
++
++
++def billing(conn) -> Dict[str, List[Dict[str, Any]]]:
++    subs = conn.execute(
++        """SELECT s.subscription_id AS id, s.tenant_id AS firm_id, t.company_name AS firm, s.subscription_code AS code, s.plan_name AS plan, s.plan_type,
++                  s.max_users, s.max_organizations AS max_clients, s.storage_limit_gb, s.billing_frequency, s.start_date, s.expiry_date,
++                  s.subscription_status AS status, s.amount_paid, s.currency_code AS currency
++             FROM billing_schema.subscriptions s JOIN core_schema.tenants t USING (tenant_id)
++            WHERE NOT coalesce(s.is_deleted, false) AND t.tenant_code <> 'PLATFORM' ORDER BY t.company_name, s.expiry_date DESC""").fetchall()
++    invoices = conn.execute(
++        """SELECT i.invoice_id AS id, i.tenant_id AS firm_id, t.company_name AS firm, i.invoice_no, i.amount, i.status, i.due_date, i.paid_at
++             FROM billing_schema.subscription_invoices i JOIN core_schema.tenants t USING (tenant_id) ORDER BY i.due_date DESC""").fetchall()
++    return {"subscriptions": subs, "invoices": invoices}
++
++
++def update_subscription(conn, actor: CurrentUser, sub_id: UUID, d) -> Dict[str, Any]:
++    before = conn.execute("SELECT * FROM billing_schema.subscriptions WHERE subscription_id = %s AND NOT coalesce(is_deleted, false) FOR UPDATE", (sub_id,)).fetchone()
++    if before is None:
++        raise HTTPException(status.HTTP_404_NOT_FOUND, "Subscription not found")
++    ch = {k: v for k, v in d.model_dump(exclude_unset=True).items() if v is not None}
++    cols = {"plan": "plan_type", "status": "subscription_status", "expiry_date": "expiry_date", "max_users": "max_users",
++            "max_clients": "max_organizations", "amount_paid": "amount_paid"}
++    sets, vals = [f"{cols[k]} = %s" for k in ch], list(ch.values())
++    if "plan" in ch:
++        sets.append("plan_name = %s"); vals.append(ch["plan"].capitalize())
++    if sets:
++        conn.execute(f"UPDATE billing_schema.subscriptions SET {', '.join(sets)}, updated_by = %s, updated_at = now(), row_version = row_version + 1 WHERE subscription_id = %s",
++                     [*vals, actor.id, sub_id])
++        firm_sets = {k: v for k, v in (("subscription_plan", ch.get("plan")), ("max_users", ch.get("max_users"))) if v is not None}
++        if firm_sets:  # the firm keeps the same plan and user limit as its subscription
++            conn.execute(f"UPDATE core_schema.tenants SET {', '.join(f'{k} = %s' for k in firm_sets)}, updated_at = now() WHERE tenant_id = %s",
++                         [*firm_sets.values(), before["tenant_id"]])
++        log_activity(conn, actor.tenant_id, actor.id, "subscription", sub_id, "update", {cols[k]: before[cols[k]] for k in ch}, ch)
++    return next(s for s in billing(conn)["subscriptions"] if s["id"] == sub_id)
++
++
++def logs(conn, firm_id: Optional[UUID], limit: int) -> Dict[str, List[Dict[str, Any]]]:
++    """What people did (activity log) and when they signed in, newest first, for one firm or for all."""
++    p = {"firm": firm_id, "limit": limit}
++    activity = conn.execute(
++        """SELECT a.activity_id AS id, a.created_at, t.company_name AS firm, u.full_name AS who, a.entity_type, a.entity_id, a.action, a.new_values AS details
++             FROM security_schema.activity_logs a JOIN core_schema.tenants t ON t.tenant_id = a.tenant_id
++             LEFT JOIN core_schema.users u ON u.user_id = a.user_id
++            WHERE %(firm)s::uuid IS NULL OR a.tenant_id = %(firm)s ORDER BY a.created_at DESC LIMIT %(limit)s""", p).fetchall()
++    logins = conn.execute(
++        """SELECT s.session_id AS id, s.login_at, t.company_name AS firm, u.full_name AS who, s.ip_address::text AS ip, left(s.device_info, 120) AS device,
++                  s.revoked_at, s.expires_at
++             FROM core_schema.user_sessions s JOIN core_schema.tenants t ON t.tenant_id = s.tenant_id JOIN core_schema.users u ON u.user_id = s.user_id
++            WHERE %(firm)s::uuid IS NULL OR s.tenant_id = %(firm)s ORDER BY s.login_at DESC LIMIT %(limit)s""", p).fetchall()
++    return {"activity": activity, "logins": logins}
+--- live/backend/app/modules/platform/router.py
++++ new/backend/app/modules/platform/router.py
+@@ -0,0 +1,66 @@
++from typing import Optional
++from uuid import UUID
++
++from fastapi import APIRouter, Depends, Query, status
++
++from app.core import db
++from app.core.deps import CurrentUser, require_roles
++from app.modules.platform import service
++from app.modules.platform.schemas import FirmCreate, FirmUpdate, PasswordReset, SubscriptionUpdate, UserSwitch
++
++router = APIRouter(prefix="/platform", tags=["platform"])
++OWNER = require_roles(service.ROLE)  # only the platform owner; no firm role can reach these
++
++
++@router.get("/firms")
++def list_firms(_: CurrentUser = Depends(OWNER)):
++    with db.tx() as conn:
++        return service.list_firms(conn)
++
++
++@router.post("/firms", status_code=status.HTTP_201_CREATED)
++def create_firm(body: FirmCreate, actor: CurrentUser = Depends(OWNER)):
++    with db.tx() as conn:
++        return service.create_firm(conn, actor, body)
++
++
++@router.patch("/firms/{firm_id}")
++def update_firm(firm_id: UUID, body: FirmUpdate, actor: CurrentUser = Depends(OWNER)):
++    with db.tx() as conn:
++        return service.update_firm(conn, actor, firm_id, body)
++
++
++@router.get("/firms/{firm_id}/users")
++def firm_users(firm_id: UUID, _: CurrentUser = Depends(OWNER)):
++    with db.tx() as conn:
++        return service.firm_users(conn, firm_id)
++
++
++@router.post("/users/{user_id}/reset-password", status_code=status.HTTP_204_NO_CONTENT)
++def reset_password(user_id: UUID, body: PasswordReset, actor: CurrentUser = Depends(OWNER)):
++    with db.tx() as conn:
++        service.reset_password(conn, actor, user_id, body.new_password)
++
++
++@router.put("/users/{user_id}/active", status_code=status.HTTP_204_NO_CONTENT)
++def switch_user(user_id: UUID, body: UserSwitch, actor: CurrentUser = Depends(OWNER)):
++    with db.tx() as conn:
++        service.switch_user(conn, actor, user_id, body.is_active)
++
++
++@router.get("/billing")
++def billing(_: CurrentUser = Depends(OWNER)):
++    with db.tx() as conn:
++        return service.billing(conn)
++
++
++@router.patch("/subscriptions/{sub_id}")
++def update_subscription(sub_id: UUID, body: SubscriptionUpdate, actor: CurrentUser = Depends(OWNER)):
++    with db.tx() as conn:
++        return service.update_subscription(conn, actor, sub_id, body)
++
++
++@router.get("/logs")
++def logs(firm_id: Optional[UUID] = None, limit: int = Query(default=200, ge=1, le=1000), _: CurrentUser = Depends(OWNER)):
++    with db.tx() as conn:
++        return service.logs(conn, firm_id, limit)
+--- live/backend/scripts/platform_owner.py
++++ new/backend/scripts/platform_owner.py
+@@ -0,0 +1,67 @@
++"""Makes the platform owner ("Superior Admin") login: the one person above every firm. Run from backend/:
++   .venv/bin/python scripts/platform_owner.py --name "Full Name" --email owner@example.com
++The password is asked for twice and is never shown or stored in plain text. With --password-file the first line of that
++file is used instead (for a scripted setup); delete the file afterwards. Running it again with the same e-mail changes nothing.
++It adds, when missing, the role platform_owner and the firm PLATFORM that holds this login (not a CA firm: it has no clients,
++years or files and is left out of every firm list)."""
++import argparse
++import getpass
++import sys
++import warnings
++from pathlib import Path
++
++warnings.filterwarnings("ignore")
++sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
++
++from app.core import db  # noqa: E402
++from app.core.security import hash_password  # noqa: E402
++from app.modules.platform.service import PLATFORM, ROLE  # noqa: E402
++
++
++def make(conn, name: str, email: str, password: str) -> str:
++    conn.execute("""INSERT INTO core_schema.roles (role_name, role_code, description, permissions)
++                    SELECT 'Platform Owner', %s, 'Adds firms, resets passwords, billing and logs of every firm', '{}'::jsonb
++                     WHERE NOT EXISTS (SELECT 1 FROM core_schema.roles WHERE role_code = %s)""", (ROLE, ROLE))
++    conn.execute("""INSERT INTO core_schema.tenants (tenant_code, company_name, company_email, company_mobile, subscription_plan, max_users, storage_limit_gb, is_active)
++                    SELECT %s, 'AuditLens Platform', 'platform@auditlens.local', '0000000000', 'platform', 5, 1, true
++                     WHERE NOT EXISTS (SELECT 1 FROM core_schema.tenants WHERE tenant_code = %s)""", (PLATFORM, PLATFORM))
++    old = conn.execute("""SELECT r.role_code FROM core_schema.users u JOIN core_schema.roles r USING (role_id)
++                           WHERE lower(u.email) = lower(%s) AND NOT u.is_deleted""", (email,)).fetchone()
++    if old:
++        return "already there" if old["role_code"] == ROLE else f"STOPPED: {email} is already a {old['role_code']} of a firm"
++    first, _, last = name.strip().partition(" ")
++    conn.execute("""INSERT INTO core_schema.users (tenant_id, role_id, first_name, last_name, full_name, email, password_hash, password_changed_at,
++                                                   failed_login_attempts, email_verified, mobile_verified, mfa_enabled, is_active)
++                    VALUES ((SELECT tenant_id FROM core_schema.tenants WHERE tenant_code = %s), (SELECT role_id FROM core_schema.roles WHERE role_code = %s),
++                            %s, %s, %s, lower(%s), %s, now(), 0, true, false, false, true)""",
++                 (PLATFORM, ROLE, first, last or None, name.strip(), email.strip(), hash_password(password)))
++    return "added"
++
++
++def main(argv=None) -> int:
++    p = argparse.ArgumentParser()
++    p.add_argument("--name", required=True)
++    p.add_argument("--email", required=True)
++    p.add_argument("--password-file")
++    a = p.parse_args(argv)
++    if a.password_file:
++        password = Path(a.password_file).read_text().splitlines()[0]
++    else:
++        password = getpass.getpass("Password (at least 8 characters): ")
++        if password != getpass.getpass("Again: "):
++            print("The two passwords are not the same.")
++            return 1
++    if len(password) < 8:
++        print("The password needs at least 8 characters.")
++        return 1
++    with db.tx() as conn:
++        result = make(conn, a.name, a.email, password)
++    print(f"Platform owner {a.email}: {result}")
++    return 1 if result.startswith("STOPPED") else 0
++
++
++if __name__ == "__main__":
++    try:
++        sys.exit(main())
++    finally:
++        db.close_pool()
+--- live/backend/tests/test_gaps.py
++++ new/backend/tests/test_gaps.py
+@@ -0,0 +1,50 @@
++"""Gaps closed on 12 Dec 2026: permission ticks for add/change/delete; the same client name only with a PAN on both."""
++from tests.files import upload
++from tests.test_screens import api  # noqa: F401  (the sample data fixture)
++
++
++def _rights(api, user_id, screen, **ticks):  # noqa: F811
++    row = {"screen": screen, "can_view": True, "can_create": True, "can_edit": True, "can_delete": True, **ticks}
++    api("superadmin", "PUT", f"/users/{user_id}/permissions", 200, _list=[row])
++
++
++def test_one_client_per_legal_name(api):  # noqa: F811
++    api("admin", "POST", "/clients", 201, legal_name="Name Check Pvt Ltd", contact_name="A", contact_email="a@a.test", contact_phone="9000000001")
++    for same in ("Name Check Pvt Ltd", "  name   check pvt ltd "):
++        r = api("admin", "POST", "/clients", 409, legal_name=same, contact_name="B", contact_email="b@b.test", contact_phone="9000000002")
++        assert "legal name already exists" in r["detail"]
++    other = api("admin", "POST", "/clients", 201, legal_name="Name Check Two", contact_name="C", contact_email="c@c.test", contact_phone="9000000003")
++    api("admin", "PATCH", f"/clients/{other['id']}", 409, legal_name="NAME CHECK PVT LTD")
++    api("admin", "PATCH", f"/clients/{other['id']}", 200, legal_name="Name Check Two")  # its own name is fine
++    # two people may share a name: with a PAN on both it is allowed
++    api("admin", "POST", "/clients", 201, legal_name="Ramesh Kumar", pan="RAMKA1111A", contact_name="R", contact_email="r1@r.test", contact_phone="9000000005")
++    api("admin", "POST", "/clients", 201, legal_name="Ramesh Kumar", pan="RAMKB2222B", contact_name="R", contact_email="r2@r.test", contact_phone="9000000006")
++    api("admin", "POST", "/clients", 409, legal_name="ramesh kumar", contact_name="R", contact_email="r3@r.test", contact_phone="9000000007")
++
++
++def test_ticks_for_add_change_delete_are_kept(api, client):  # noqa: F811
++    users = {u["full_name"]: u["id"] for u in api("superadmin", "GET", "/users")}
++    priya = users["Priya Sharma"]
++    _rights(api, priya, "clients", can_create=False, can_edit=False)
++    try:
++        r = api("admin", "POST", "/clients", 403, legal_name="No Right Co", contact_name="A", contact_email="n@r.test", contact_phone="9000000004")
++        assert "right to add in Clients" in r["detail"]
++        api("admin", "PATCH", "/clients/1", 403, contact_name="X")
++        api("superadmin", "PATCH", "/clients/1", 200, contact_name=api("superadmin", "GET", "/clients/1")["contact_name"])  # the super admin keeps every right
++    finally:
++        _rights(api, priya, "clients")
++    api("admin", "PATCH", "/clients/1", 200, contact_name=api("admin", "GET", "/clients/1")["contact_name"])
++
++    rohan = users["Rohan Verma"]
++    _rights(api, rohan, "documents", can_create=False, can_delete=False)
++    try:
++        h = api.headers("article")
++        r = client.post("/api/v1/documents/uploads", headers=h, json={"client_id": 1, "file_name": "x.pdf", "file_size_bytes": 10})
++        assert r.status_code == 403, r.text
++        _rights(api, rohan, "documents", can_delete=False)
++        d = upload(client, h, client_id=1)
++        assert client.delete(f"/api/v1/documents/{d['id']}", headers=h).status_code == 403
++        _rights(api, rohan, "documents")
++        assert client.delete(f"/api/v1/documents/{d['id']}", headers=h).status_code == 204
++    finally:
++        _rights(api, rohan, "documents")
+--- live/backend/tests/test_platform.py
++++ new/backend/tests/test_platform.py
+@@ -0,0 +1,92 @@
++"""The platform owner ("Superior Admin"): firms, their Super Admins, passwords, billing and logs (12 Dec 2026)."""
++import pytest
++
++API = "/api/v1"
++
++
++@pytest.fixture(scope="module")
++def owner(client, pg_env):
++    from app.core import db
++    from scripts import platform_owner
++    with db.tx() as conn:
++        assert platform_owner.make(conn, "Platform Owner", "owner@platform.test", "Owner@12345") == "added"
++        assert platform_owner.make(conn, "Platform Owner", "owner@platform.test", "Owner@12345") == "already there"  # a second run adds nothing
++        assert platform_owner.make(conn, "Someone", "admin@auditlens.demo", "Owner@12345").startswith("STOPPED")    # a firm login is never taken over
++    return login(client, "owner@platform.test", "Owner@12345")
++
++
++def login(client, email, password, code=200):
++    r = client.post(f"{API}/auth/login", json={"email": email, "password": password})
++    client.cookies.clear()
++    assert r.status_code == code, r.text
++    return {"Authorization": f"Bearer {r.json()['access_token']}"} if code == 200 else r.json()
++
++
++NEW = dict(code="ORCHID", name="Orchid & Co", email="office@orchid.test", mobile="9811122233", plan="professional", max_users=10, max_clients=40,
++           storage_limit_gb=20, amount=24999, admin_name="Meera Rao", admin_email="meera@orchid.test", admin_mobile="9811122234", admin_password="Meera@12345")
++
++
++def test_only_the_owner_reaches_the_platform(client, owner, sa, admin, clientuser):
++    for h in (sa, admin, clientuser):
++        assert client.get(f"{API}/platform/firms", headers=h).status_code == 403
++    firms = client.get(f"{API}/platform/firms", headers=owner).json()
++    assert "DEMO" in {f["code"] for f in firms} and "PLATFORM" not in {f["code"] for f in firms}
++    demo = next(f for f in firms if f["code"] == "DEMO")
++    assert demo["users"] > 3 and demo["current_year"] and demo["id"].isdigit()
++    assert client.get(f"{API}/clients", headers=owner).status_code == 403  # the owner sees no client data of a firm
++    assert "PLATFORM" not in str(client.get(f"{API}/users", headers=sa).json())
++
++
++def test_new_firm_with_its_super_admin(client, owner):
++    r = client.post(f"{API}/platform/firms", headers=owner, json=NEW)
++    assert r.status_code == 201, r.text
++    firm = r.json()
++    assert (firm["code"], firm["users"], firm["clients"], firm["subscription_status"]) == ("ORCHID", 1, 0, "active") and firm["current_year"]
++    assert client.post(f"{API}/platform/firms", headers=owner, json=NEW).status_code == 409                       # same code again
++    assert client.post(f"{API}/platform/firms", headers=owner, json={**NEW, "code": "ORCHID2"}).status_code == 409  # same e-mail
++    meera = login(client, "meera@orchid.test", "Meera@12345")
++    me = client.get(f"{API}/auth/me", headers=meera).json()
++    assert me["role"] == "super_admin" and me["firm_id"] == firm["id"]
++    assert client.get(f"{API}/clients", headers=meera).json() == []                                              # nothing of another firm
++    years = client.get(f"{API}/documents/financial-years", headers=meera).json()
++    assert len(years) == 2 and sum(y["is_current"] for y in years) == 1
++
++
++def test_switch_off_firm_and_reset_password(client, owner):
++    firm = next(f for f in client.get(f"{API}/platform/firms", headers=owner).json() if f["code"] == "ORCHID")
++    meera = login(client, "meera@orchid.test", "Meera@12345")
++    r = client.patch(f"{API}/platform/firms/{firm['id']}", headers=owner, json={"is_active": False})
++    assert r.status_code == 200 and r.json()["is_active"] is False
++    assert client.get(f"{API}/auth/me", headers=meera).status_code == 401                                         # out at once
++    assert "switched off" in login(client, "meera@orchid.test", "Meera@12345", 403)["detail"]
++    client.patch(f"{API}/platform/firms/{firm['id']}", headers=owner, json={"is_active": True})
++    users = client.get(f"{API}/platform/firms/{firm['id']}/users", headers=owner).json()
++    uid = next(u["id"] for u in users if u["email"] == "meera@orchid.test")
++    for _ in range(5):
++        login(client, "meera@orchid.test", "wrong-password", 401)
++    assert next(u for u in client.get(f"{API}/platform/firms/{firm['id']}/users", headers=owner).json() if u["id"] == uid)["locked"]
++    assert client.post(f"{API}/platform/users/{uid}/reset-password", headers=owner, json={"new_password": "short"}).status_code == 422
++    assert client.post(f"{API}/platform/users/{uid}/reset-password", headers=owner, json={"new_password": "Fresh@12345"}).status_code == 204
++    login(client, "meera@orchid.test", "Meera@12345", 401)
++    login(client, "meera@orchid.test", "Fresh@12345")                                                             # unlocked, new password
++    assert client.put(f"{API}/platform/users/{uid}/active", headers=owner, json={"is_active": False}).status_code == 204
++    login(client, "meera@orchid.test", "Fresh@12345", 403)
++    client.put(f"{API}/platform/users/{uid}/active", headers=owner, json={"is_active": True})
++    me = client.get(f"{API}/auth/me", headers=owner).json()
++    assert client.post(f"{API}/platform/users/{me['id']}/reset-password", headers=owner, json={"new_password": "Other@12345"}).status_code == 404
++
++
++def test_billing_and_logs(client, owner):
++    bill = client.get(f"{API}/platform/billing", headers=owner).json()
++    sub = next(s for s in bill["subscriptions"] if s["code"].startswith("SUB-ORCHID-"))
++    r = client.patch(f"{API}/platform/subscriptions/{sub['id']}", headers=owner, json={"plan": "enterprise", "max_users": 30, "status": "active"})
++    assert r.status_code == 200 and (r.json()["plan"], r.json()["max_users"]) == ("Enterprise", 30)
++    firm = next(f for f in client.get(f"{API}/platform/firms", headers=owner).json() if f["code"] == "ORCHID")
++    assert (firm["plan"], firm["max_users"]) == ("enterprise", 30)
++    assert client.patch(f"{API}/platform/subscriptions/{sub['id']}", headers=owner, json={"plan": "gold"}).status_code == 422
++    logs = client.get(f"{API}/platform/logs", headers=owner, params={"limit": 50}).json()
++    actions = {(a["entity_type"], a["action"]) for a in logs["activity"]}
++    assert {("tenant", "create"), ("tenant", "status_change"), ("subscription", "update")} <= actions and logs["logins"]
++    assert any((a["details"] or {}).get("password") == "reset by the platform owner" for a in logs["activity"])
++    one = client.get(f"{API}/platform/logs", headers=owner, params={"firm_id": firm["id"]}).json()
++    assert one["logins"] and {x["firm"] for x in one["logins"]} == {"Orchid & Co"}
+--- live/frontend/src/features/clients/ImportClientsDialog.tsx
++++ new/frontend/src/features/clients/ImportClientsDialog.tsx
+@@ -0,0 +1,117 @@
++import { useState } from 'react'
++import { useQueryClient } from '@tanstack/react-query'
++import { Modal } from '@/shared/components/Modal'
++import { Button } from '@/shared/components/Button'
++import { G } from '@/shared/components/GrayKpi'
++import { clientsApi } from '@/shared/api/clients'
++import { errorText } from '@/shared/api/documents'
++
++/** The columns of the two CSV templates on the Clients page (see CLIENT_TEMPLATES). */
++const COLUMNS: Record<string, string> = {
++  'legal name': 'legal_name', 'trade name': 'trade_name', pan: 'pan', gstin: 'gstin', 'contact name': 'contact_name',
++  'contact email': 'contact_email', 'contact phone': 'contact_phone', address: 'address', state: 'state',
++  'gst enabled': 'gst_enabled', 'tds enabled': 'tds_enabled', 'audit enabled': 'audit_enabled',
++}
++const FLAGS = new Set(['gst_enabled', 'tds_enabled', 'audit_enabled'])
++
++/** Reads CSV text: commas, quotes ("a, b" and "" inside quotes) and Windows or Unix line ends. */
++export function readCsv(text: string): string[][] {
++  const rows: string[][] = []
++  let row: string[] = [], cell = '', quoted = false
++  for (let i = 0; i < text.length; i++) {
++    const c = text[i]
++    if (quoted) {
++      if (c === '"' && text[i + 1] === '"') { cell += '"'; i++ } else if (c === '"') quoted = false; else cell += c
++    } else if (c === '"') quoted = true
++    else if (c === ',') { row.push(cell); cell = '' }
++    else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(cell); rows.push(row); row = []; cell = '' }
++    else cell += c
++  }
++  if (cell || row.length) { row.push(cell); rows.push(row) }
++  return rows.filter(r => r.some(v => v.trim()))
++}
++
++type Line = { n: number; data: Record<string, string | boolean>; problem?: string; result?: string; ok?: boolean }
++
++function toLines(rows: string[][]): Line[] {
++  const [head = [], ...body] = rows
++  const keys = head.map(h => COLUMNS[h.replace(/^﻿/, '').trim().toLowerCase()])
++  return body.map((cells, i) => {
++    const data: Record<string, string | boolean> = {}
++    keys.forEach((k, j) => {
++      const v = (cells[j] ?? '').trim()
++      if (!k || !v) return
++      data[k] = FLAGS.has(k) ? /^(yes|y|true|1)$/i.test(v) : k === 'pan' || k === 'gstin' ? v.toUpperCase() : v
++    })
++    if (!data.contact_name && data.legal_name) data.contact_name = String(data.legal_name)  // the bulk template has no contact name
++    const missing = ['legal_name', 'contact_email', 'contact_phone'].filter(k => !data[k])
++    return { n: i + 2, data, problem: missing.length ? `Missing: ${missing.map(m => m.replace('_', ' ')).join(', ')}` : undefined }
++  })
++}
++
++/** Adds clients from a filled CSV template, one by one through the normal onboarding API, so the same checks apply
++ *  (PAN, GSTIN and name already in use are refused; a second import of the same file adds nothing). */
++export function ImportClientsDialog({ onClose }: { onClose: () => void }) {
++  const qc = useQueryClient()
++  const [lines, setLines] = useState<Line[]>([])
++  const [fileName, setFileName] = useState('')
++  const [busy, setBusy] = useState(false)
++  const [done, setDone] = useState(false)
++
++  async function read(file?: File) {
++    if (!file) return
++    setFileName(file.name); setDone(false)
++    setLines(/\.csv$/i.test(file.name) ? toLines(readCsv(await file.text())) : [{ n: 0, data: {}, problem: 'Save the sheet as CSV (File > Save As > CSV) and choose that file.' }])
++  }
++
++  async function run() {
++    setBusy(true)
++    const out = [...lines]
++    for (const line of out) {
++      if (line.problem || line.ok) continue
++      try {
++        const { data } = await clientsApi.create(line.data as never)
++        line.ok = true; line.result = `Added as client ${data.id}`
++      } catch (e) {
++        line.result = errorText(e)
++      }
++      setLines([...out])
++    }
++    setBusy(false); setDone(true)
++    qc.invalidateQueries({ queryKey: ['clients'] })
++  }
++
++  const ready = lines.filter(l => !l.problem && !l.ok).length
++  return (
++    <Modal open onOpenChange={o => { if (!o && !busy) onClose() }} title="Import clients" size="lg">
++      <p className="text-sm mb-3" style={{ color: G.secondary }}>
++        Fill in a template from “Download Templates”, save it as CSV and choose it here. Each line is added like a normal onboarding; lines with a PAN, GSTIN or name that is already used are refused.
++      </p>
++      <input type="file" accept=".csv" aria-label="Choose CSV file" onChange={e => read(e.target.files?.[0])} className="text-sm" />
++      {lines.length > 0 && (
++        <div className="mt-4 max-h-[45vh] overflow-auto rounded-lg" style={{ border: `1px solid ${G.border}` }}>
++          <table className="w-full text-sm">
++            <thead><tr style={{ color: G.secondary }}><th className="text-left px-3 py-2">Line</th><th className="text-left px-3 py-2">Client</th><th className="text-left px-3 py-2">PAN</th><th className="text-left px-3 py-2">Result</th></tr></thead>
++            <tbody>
++              {lines.map(l => (
++                <tr key={l.n} style={{ borderTop: `1px solid ${G.border}` }}>
++                  <td className="px-3 py-2">{l.n || '—'}</td>
++                  <td className="px-3 py-2">{String(l.data.legal_name ?? '')}</td>
++                  <td className="px-3 py-2">{String(l.data.pan ?? '')}</td>
++                  <td className="px-3 py-2" style={{ color: l.ok ? '#166534' : l.problem || l.result ? '#B91C1C' : G.secondary }}>{l.problem ?? l.result ?? 'Ready'}</td>
++                </tr>
++              ))}
++            </tbody>
++          </table>
++        </div>
++      )}
++      <div className="flex justify-between items-center gap-2 mt-4">
++        <span className="text-xs" style={{ color: G.secondary }}>{fileName && `${fileName}: ${lines.filter(l => l.ok).length} added, ${ready} ready`}</span>
++        <div className="flex gap-2">
++          <Button variant="secondary" type="button" disabled={busy} onClick={onClose}>{done ? 'Close' : 'Cancel'}</Button>
++          <Button type="button" loading={busy} disabled={!ready} onClick={run}>Import {ready || ''} client{ready === 1 ? '' : 's'}</Button>
++        </div>
++      </div>
++    </Modal>
++  )
++}
+--- live/frontend/src/features/platform/PlatformPage.tsx
++++ new/frontend/src/features/platform/PlatformPage.tsx
+@@ -0,0 +1,317 @@
++import { useState } from 'react'
++import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
++import { toast } from 'sonner'
++import { Building2, KeyRound, Plus, Power, ReceiptText, ScrollText, Users } from 'lucide-react'
++import { PageHeader } from '@/shared/components/PageHeader'
++import { Button } from '@/shared/components/Button'
++import { Modal } from '@/shared/components/Modal'
++import { Input } from '@/shared/components/Input'
++import { platformApi, type Firm, type FirmUser, type NewFirm, type Subscription } from '@/shared/api/platform'
++
++type Tab = 'firms' | 'billing' | 'logs'
++const PLANS = ['starter', 'professional', 'enterprise']
++const errText = (e: unknown) => {
++  const d = (e as { response?: { data?: { detail?: unknown } } })?.response?.data?.detail
++  return typeof d === 'string' ? d : Array.isArray(d) ? d.map((x: { msg?: string }) => x.msg).join('; ') : 'Something went wrong'
++}
++const day = (s: string | null) => (s ? new Date(s).toLocaleDateString('en-IN', { day: '2-digit', month: 'short', year: 'numeric' }) : '—')
++const when = (s: string | null) => (s ? new Date(s).toLocaleString('en-IN', { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '—')
++const size = (b: number) => (b > 1e9 ? `${(b / 1e9).toFixed(1)} GB` : `${(b / 1e6).toFixed(1)} MB`)
++const roleName: Record<string, string> = { super_admin: 'Super Admin', admin: 'Admin CA', article: 'Article', client: 'Client' }
++
++function Pill({ ok, yes, no }: { ok: boolean; yes: string; no: string }) {
++  return <span className={`rounded-full px-2 py-0.5 text-[11px] font-semibold ${ok ? 'bg-emerald-50 text-emerald-700' : 'bg-red-50 text-red-600'}`}>{ok ? yes : no}</span>
++}
++
++export function PlatformPage() {
++  const [tab, setTab] = useState<Tab>('firms')
++  const tabs: { id: Tab; label: string; icon: typeof Building2 }[] = [
++    { id: 'firms', label: 'Firms', icon: Building2 }, { id: 'billing', label: 'Billing', icon: ReceiptText }, { id: 'logs', label: 'Logs', icon: ScrollText },
++  ]
++  return (
++    <div className="p-6 max-w-7xl mx-auto">
++      <PageHeader title="Platform" description="Every CA firm on AuditLens: add firms and their Super Admin, switch them on or off, reset passwords, billing and logs." />
++      <div className="mb-5 flex gap-1 border-b border-neutral-200">
++        {tabs.map(t => (
++          <button key={t.id} onClick={() => setTab(t.id)}
++            className={`flex items-center gap-1.5 px-4 py-2 text-sm font-medium border-b-2 -mb-px ${tab === t.id ? 'border-primary-600 text-primary-700' : 'border-transparent text-neutral-500 hover:text-neutral-800'}`}>
++            <t.icon className="h-4 w-4" />{t.label}
++          </button>
++        ))}
++      </div>
++      {tab === 'firms' && <FirmsTab />}
++      {tab === 'billing' && <BillingTab />}
++      {tab === 'logs' && <LogsTab />}
++    </div>
++  )
++}
++
++function FirmsTab() {
++  const qc = useQueryClient()
++  const { data: firms = [], isLoading } = useQuery({ queryKey: ['platform', 'firms'], queryFn: platformApi.firms })
++  const [adding, setAdding] = useState(false)
++  const [open, setOpen] = useState<Firm | null>(null)
++  const toggle = useMutation({
++    mutationFn: (f: Firm) => platformApi.updateFirm(f.id, { is_active: !f.is_active }),
++    onSuccess: f => { toast.success(f.is_active ? `${f.name} is switched on` : `${f.name} is switched off. Its people are signed out.`); qc.invalidateQueries({ queryKey: ['platform'] }) },
++    onError: e => toast.error(errText(e)),
++  })
++  return (
++    <>
++      <div className="mb-4 flex items-center justify-between">
++        <p className="text-sm text-neutral-500">{firms.length} firms · {firms.filter(f => f.is_active).length} switched on</p>
++        <Button size="sm" onClick={() => setAdding(true)}><Plus className="h-4 w-4 mr-1" />Add firm</Button>
++      </div>
++      <div className="overflow-x-auto rounded-xl border border-neutral-200 bg-white">
++        <table className="w-full text-sm">
++          <thead className="bg-neutral-50 text-left text-xs text-neutral-500">
++            <tr>{['Firm', 'Plan', 'People', 'Clients', 'Files', 'Year', 'Subscription', 'Last login', 'State', ''].map(h => <th key={h} className="px-3 py-2 font-semibold">{h}</th>)}</tr>
++          </thead>
++          <tbody>
++            {isLoading && <tr><td colSpan={10} className="px-3 py-6 text-center text-neutral-400">Loading…</td></tr>}
++            {firms.map(f => (
++              <tr key={f.id} className="border-t border-neutral-100">
++                <td className="px-3 py-2"><p className="font-semibold text-neutral-900">{f.name}</p><p className="text-xs text-neutral-400">{f.code} · {f.email}</p></td>
++                <td className="px-3 py-2 capitalize">{f.plan}</td>
++                <td className="px-3 py-2">{f.active_users} / {f.max_users}</td>
++                <td className="px-3 py-2">{f.clients}</td>
++                <td className="px-3 py-2">{f.documents} <span className="text-xs text-neutral-400">({size(Number(f.stored_bytes))})</span></td>
++                <td className="px-3 py-2">{f.current_year ?? '—'}</td>
++                <td className="px-3 py-2"><span className="capitalize">{f.subscription_status ?? 'none'}</span><p className="text-xs text-neutral-400">to {day(f.subscription_expiry)}</p></td>
++                <td className="px-3 py-2 text-xs">{when(f.last_login)}</td>
++                <td className="px-3 py-2"><Pill ok={f.is_active} yes="On" no="Off" /></td>
++                <td className="px-3 py-2 whitespace-nowrap text-right">
++                  <Button size="sm" variant="secondary" onClick={() => setOpen(f)}><Users className="h-3.5 w-3.5 mr-1" />People</Button>{' '}
++                  <Button size="sm" variant={f.is_active ? 'danger-outline' : 'success'} loading={toggle.isPending && toggle.variables?.id === f.id}
++                    onClick={() => { if (!f.is_active || window.confirm(`Switch off ${f.name}? Nobody of this firm can sign in until you switch it on again. No data is deleted.`)) toggle.mutate(f) }}>
++                    <Power className="h-3.5 w-3.5 mr-1" />{f.is_active ? 'Switch off' : 'Switch on'}
++                  </Button>
++                </td>
++              </tr>
++            ))}
++          </tbody>
++        </table>
++      </div>
++      <AddFirmDialog open={adding} onOpenChange={setAdding} />
++      {open && <PeopleDialog firm={open} onClose={() => setOpen(null)} />}
++    </>
++  )
++}
++
++const EMPTY: NewFirm = { code: '', name: '', email: '', mobile: '', gstin: '', pan: '', plan: 'professional', max_users: 25, max_clients: 100, storage_limit_gb: 50, amount: 0,
++  admin_name: '', admin_email: '', admin_mobile: '', admin_password: '' }
++
++function AddFirmDialog({ open, onOpenChange }: { open: boolean; onOpenChange: (o: boolean) => void }) {
++  const qc = useQueryClient()
++  const [f, setF] = useState<NewFirm>(EMPTY)
++  const set = <K extends keyof NewFirm>(k: K, v: NewFirm[K]) => setF(p => ({ ...p, [k]: v }))
++  const save = useMutation({
++    mutationFn: () => platformApi.createFirm({ ...f, code: f.code.trim().toUpperCase(), gstin: f.gstin?.trim() || undefined, pan: f.pan?.trim() || undefined,
++      admin_mobile: f.admin_mobile?.trim() || undefined }),
++    onSuccess: firm => {
++      toast.success(`${firm.name} is added. ${f.admin_name} can now sign in as its Super Admin.`)
++      qc.invalidateQueries({ queryKey: ['platform'] }); setF(EMPTY); onOpenChange(false)
++    },
++    onError: e => toast.error(errText(e)),
++  })
++  const ready = f.code && f.name && f.email && f.mobile && f.admin_name && f.admin_email && f.admin_password.length >= 8
++  return (
++    <Modal open={open} onOpenChange={onOpenChange} title="Add a firm" size="lg"
++      description="The firm gets its current and previous financial year, a one-year subscription and its first Super Admin. The Super Admin adds everybody else."
++      footer={<><Button variant="secondary" onClick={() => onOpenChange(false)}>Cancel</Button><Button disabled={!ready} loading={save.isPending} onClick={() => save.mutate()}>Add firm</Button></>}>
++      <div className="grid grid-cols-2 gap-3">
++        <Input label="Firm code *" hint="Capital letters and digits, e.g. LOTUS" value={f.code} onChange={e => set('code', e.target.value.toUpperCase())} />
++        <Input label="Firm name *" value={f.name} onChange={e => set('name', e.target.value)} />
++        <Input label="Firm e-mail *" type="email" value={f.email} onChange={e => set('email', e.target.value)} />
++        <Input label="Firm mobile *" value={f.mobile} onChange={e => set('mobile', e.target.value)} />
++        <Input label="GSTIN" value={f.gstin} onChange={e => set('gstin', e.target.value.toUpperCase())} />
++        <Input label="PAN" value={f.pan} onChange={e => set('pan', e.target.value.toUpperCase())} />
++        <label className="flex flex-col gap-1.5 text-sm font-medium text-neutral-700">Plan
++          <select className="h-11 rounded-lg border border-neutral-300 px-3 text-sm" value={f.plan} onChange={e => set('plan', e.target.value)}>
++            {PLANS.map(p => <option key={p} value={p}>{p[0].toUpperCase() + p.slice(1)}</option>)}
++          </select>
++        </label>
++        <Input label="Amount paid (₹)" type="number" min={0} value={f.amount} onChange={e => set('amount', Number(e.target.value))} />
++        <Input label="Most people" type="number" min={1} value={f.max_users} onChange={e => set('max_users', Number(e.target.value))} />
++        <Input label="Most clients" type="number" min={1} value={f.max_clients} onChange={e => set('max_clients', Number(e.target.value))} />
++        <Input label="Storage (GB)" type="number" min={1} value={f.storage_limit_gb} onChange={e => set('storage_limit_gb', Number(e.target.value))} />
++        <div />
++        <p className="col-span-2 mt-2 text-xs font-bold uppercase tracking-wide text-neutral-500">First Super Admin of the firm</p>
++        <Input label="Full name *" value={f.admin_name} onChange={e => set('admin_name', e.target.value)} />
++        <Input label="E-mail (sign-in) *" type="email" value={f.admin_email} onChange={e => set('admin_email', e.target.value)} />
++        <Input label="Mobile" value={f.admin_mobile} onChange={e => set('admin_mobile', e.target.value)} />
++        <Input label="First password *" type="password" autoComplete="new-password" hint="At least 8 characters. Give it to the person; they can change it in My profile."
++          value={f.admin_password} onChange={e => set('admin_password', e.target.value)} />
++      </div>
++    </Modal>
++  )
++}
++
++function PeopleDialog({ firm, onClose }: { firm: Firm; onClose: () => void }) {
++  const qc = useQueryClient()
++  const { data: people = [], isLoading } = useQuery({ queryKey: ['platform', 'users', firm.id], queryFn: () => platformApi.users(firm.id) })
++  const [resetFor, setResetFor] = useState<FirmUser | null>(null)
++  const [pw, setPw] = useState('')
++  const refresh = () => qc.invalidateQueries({ queryKey: ['platform'] })
++  const reset = useMutation({
++    mutationFn: () => platformApi.resetPassword(resetFor!.id, pw),
++    onSuccess: () => { toast.success(`New password set for ${resetFor!.full_name}. The login is unlocked and signed out everywhere.`); setResetFor(null); setPw(''); refresh() },
++    onError: e => toast.error(errText(e)),
++  })
++  const flip = useMutation({
++    mutationFn: (u: FirmUser) => platformApi.switchUser(u.id, !u.is_active),
++    onSuccess: refresh, onError: e => toast.error(errText(e)),
++  })
++  return (
++    <Modal open onOpenChange={o => !o && onClose()} title={`People of ${firm.name}`} size="xl">
++      <div className="max-h-[60vh] overflow-auto">
++        <table className="w-full text-sm">
++          <thead className="text-left text-xs text-neutral-500"><tr>{['Name', 'Role', 'E-mail', 'Last login', 'State', ''].map(h => <th key={h} className="px-2 py-1.5">{h}</th>)}</tr></thead>
++          <tbody>
++            {isLoading && <tr><td colSpan={6} className="py-4 text-center text-neutral-400">Loading…</td></tr>}
++            {people.map(u => (
++              <tr key={u.id} className="border-t border-neutral-100">
++                <td className="px-2 py-1.5 font-medium">{u.full_name}<span className="ml-1 text-xs text-neutral-400">{u.code}</span></td>
++                <td className="px-2 py-1.5">{roleName[u.role] ?? u.role}</td>
++                <td className="px-2 py-1.5 text-xs">{u.email}</td>
++                <td className="px-2 py-1.5 text-xs">{when(u.last_login)}</td>
++                <td className="px-2 py-1.5">{u.locked ? <Pill ok={false} yes="" no="Locked" /> : <Pill ok={u.is_active} yes="Active" no="Off" />}</td>
++                <td className="px-2 py-1.5 whitespace-nowrap text-right">
++                  <Button size="sm" variant="secondary" onClick={() => { setResetFor(u); setPw('') }}><KeyRound className="h-3.5 w-3.5 mr-1" />Reset password</Button>{' '}
++                  <Button size="sm" variant={u.is_active ? 'danger-outline' : 'success'} onClick={() => flip.mutate(u)}>{u.is_active ? 'Switch off' : 'Switch on'}</Button>
++                </td>
++              </tr>
++            ))}
++          </tbody>
++        </table>
++      </div>
++      {resetFor && (
++        <div className="mt-4 rounded-xl border border-neutral-200 bg-neutral-50 p-3">
++          <p className="mb-2 text-sm font-semibold">New password for {resetFor.full_name}</p>
++          <div className="flex items-end gap-2">
++            <div className="flex-1"><Input type="password" autoComplete="new-password" placeholder="At least 8 characters" value={pw} onChange={e => setPw(e.target.value)} /></div>
++            <Button variant="secondary" onClick={() => setResetFor(null)}>Cancel</Button>
++            <Button disabled={pw.length < 8} loading={reset.isPending} onClick={() => reset.mutate()}>Save</Button>
++          </div>
++        </div>
++      )}
++    </Modal>
++  )
++}
++
++function BillingTab() {
++  const { data, isLoading } = useQuery({ queryKey: ['platform', 'billing'], queryFn: platformApi.billing })
++  const [edit, setEdit] = useState<Subscription | null>(null)
++  const subs = data?.subscriptions ?? []
++  const total = subs.reduce((s, x) => s + Number(x.amount_paid ?? 0), 0)
++  return (
++    <>
++      <p className="mb-3 text-sm text-neutral-500">{subs.length} subscriptions · ₹{total.toLocaleString('en-IN')} paid in all</p>
++      <div className="overflow-x-auto rounded-xl border border-neutral-200 bg-white">
++        <table className="w-full text-sm">
++          <thead className="bg-neutral-50 text-left text-xs text-neutral-500">
++            <tr>{['Firm', 'Code', 'Plan', 'People', 'Clients', 'Storage', 'From', 'To', 'Paid', 'State', ''].map(h => <th key={h} className="px-3 py-2 font-semibold">{h}</th>)}</tr>
++          </thead>
++          <tbody>
++            {isLoading && <tr><td colSpan={11} className="px-3 py-6 text-center text-neutral-400">Loading…</td></tr>}
++            {subs.map(s => (
++              <tr key={s.id} className="border-t border-neutral-100">
++                <td className="px-3 py-2 font-medium">{s.firm}</td><td className="px-3 py-2 text-xs">{s.code}</td><td className="px-3 py-2">{s.plan}</td>
++                <td className="px-3 py-2">{s.max_users}</td><td className="px-3 py-2">{s.max_clients}</td><td className="px-3 py-2">{s.storage_limit_gb} GB</td>
++                <td className="px-3 py-2 text-xs">{day(s.start_date)}</td><td className="px-3 py-2 text-xs">{day(s.expiry_date)}</td>
++                <td className="px-3 py-2">₹{Number(s.amount_paid ?? 0).toLocaleString('en-IN')}</td>
++                <td className="px-3 py-2"><Pill ok={s.status === 'active'} yes="Active" no={s.status[0].toUpperCase() + s.status.slice(1)} /></td>
++                <td className="px-3 py-2 text-right"><Button size="sm" variant="secondary" onClick={() => setEdit(s)}>Change</Button></td>
++              </tr>
++            ))}
++          </tbody>
++        </table>
++      </div>
++      <h3 className="mt-6 mb-2 text-sm font-semibold text-neutral-700">Invoices</h3>
++      {(data?.invoices ?? []).length === 0 ? <p className="text-sm text-neutral-400">No invoices yet.</p> : (
++        <div className="overflow-x-auto rounded-xl border border-neutral-200 bg-white">
++          <table className="w-full text-sm">
++            <thead className="bg-neutral-50 text-left text-xs text-neutral-500"><tr>{['Firm', 'Invoice', 'Amount', 'Due', 'Paid on', 'State'].map(h => <th key={h} className="px-3 py-2">{h}</th>)}</tr></thead>
++            <tbody>{data!.invoices.map(i => (
++              <tr key={i.id} className="border-t border-neutral-100"><td className="px-3 py-2">{i.firm}</td><td className="px-3 py-2">{i.invoice_no}</td>
++                <td className="px-3 py-2">₹{Number(i.amount).toLocaleString('en-IN')}</td><td className="px-3 py-2">{day(i.due_date)}</td><td className="px-3 py-2">{day(i.paid_at)}</td>
++                <td className="px-3 py-2 capitalize">{i.status}</td></tr>))}</tbody>
++          </table>
++        </div>
++      )}
++      {edit && <SubscriptionDialog sub={edit} onClose={() => setEdit(null)} />}
++    </>
++  )
++}
++
++function SubscriptionDialog({ sub, onClose }: { sub: Subscription; onClose: () => void }) {
++  const qc = useQueryClient()
++  const [d, setD] = useState({ plan: sub.plan_type, status: sub.status, expiry_date: sub.expiry_date, max_users: sub.max_users, max_clients: sub.max_clients,
++    amount_paid: Number(sub.amount_paid ?? 0) })
++  const save = useMutation({
++    mutationFn: () => platformApi.updateSubscription(sub.id, d),
++    onSuccess: () => { toast.success('Subscription saved'); qc.invalidateQueries({ queryKey: ['platform'] }); onClose() },
++    onError: e => toast.error(errText(e)),
++  })
++  const sel = 'h-11 rounded-lg border border-neutral-300 px-3 text-sm'
++  return (
++    <Modal open onOpenChange={o => !o && onClose()} title={`Subscription of ${sub.firm}`}
++      footer={<><Button variant="secondary" onClick={onClose}>Cancel</Button><Button loading={save.isPending} onClick={() => save.mutate()}>Save</Button></>}>
++      <div className="grid grid-cols-2 gap-3">
++        <label className="flex flex-col gap-1.5 text-sm font-medium text-neutral-700">Plan
++          <select className={sel} value={d.plan} onChange={e => setD({ ...d, plan: e.target.value })}>{PLANS.map(p => <option key={p} value={p}>{p}</option>)}</select></label>
++        <label className="flex flex-col gap-1.5 text-sm font-medium text-neutral-700">State
++          <select className={sel} value={d.status} onChange={e => setD({ ...d, status: e.target.value })}>{['active', 'suspended', 'expired', 'cancelled'].map(p => <option key={p}>{p}</option>)}</select></label>
++        <Input label="Valid to" type="date" value={d.expiry_date} onChange={e => setD({ ...d, expiry_date: e.target.value })} />
++        <Input label="Amount paid (₹)" type="number" min={0} value={d.amount_paid} onChange={e => setD({ ...d, amount_paid: Number(e.target.value) })} />
++        <Input label="Most people" type="number" min={1} value={d.max_users} onChange={e => setD({ ...d, max_users: Number(e.target.value) })} />
++        <Input label="Most clients" type="number" min={1} value={d.max_clients} onChange={e => setD({ ...d, max_clients: Number(e.target.value) })} />
++      </div>
++    </Modal>
++  )
++}
++
++function LogsTab() {
++  const { data: firms = [] } = useQuery({ queryKey: ['platform', 'firms'], queryFn: platformApi.firms })
++  const [firm, setFirm] = useState('')
++  const [view, setView] = useState<'activity' | 'logins'>('activity')
++  const { data, isLoading } = useQuery({ queryKey: ['platform', 'logs', firm], queryFn: () => platformApi.logs(firm) })
++  return (
++    <>
++      <div className="mb-3 flex flex-wrap items-center gap-2">
++        <select className="h-9 rounded-lg border border-neutral-300 px-2 text-sm" value={firm} onChange={e => setFirm(e.target.value)}>
++          <option value="">All firms</option>{firms.map(f => <option key={f.id} value={f.id}>{f.name}</option>)}
++        </select>
++        {(['activity', 'logins'] as const).map(v => (
++          <Button key={v} size="sm" variant={view === v ? 'primary' : 'secondary'} onClick={() => setView(v)}>{v === 'activity' ? 'What people did' : 'Sign-ins'}</Button>
++        ))}
++        <span className="text-xs text-neutral-400">Newest 200</span>
++      </div>
++      <div className="overflow-x-auto rounded-xl border border-neutral-200 bg-white">
++        <table className="w-full text-sm">
++          {view === 'activity' ? (
++            <>
++              <thead className="bg-neutral-50 text-left text-xs text-neutral-500"><tr>{['When', 'Firm', 'Who', 'What', 'Action', 'Details'].map(h => <th key={h} className="px-3 py-2">{h}</th>)}</tr></thead>
++              <tbody>{isLoading ? <tr><td colSpan={6} className="px-3 py-6 text-center text-neutral-400">Loading…</td></tr> : (data?.activity ?? []).map(a => (
++                <tr key={a.id} className="border-t border-neutral-100 align-top">
++                  <td className="px-3 py-1.5 text-xs whitespace-nowrap">{when(a.created_at)}</td><td className="px-3 py-1.5">{a.firm}</td><td className="px-3 py-1.5">{a.who ?? '—'}</td>
++                  <td className="px-3 py-1.5">{a.entity_type}</td><td className="px-3 py-1.5">{a.action.replace('_', ' ')}</td>
++                  <td className="px-3 py-1.5 text-xs text-neutral-500 max-w-md truncate" title={JSON.stringify(a.details)}>{a.details ? JSON.stringify(a.details) : ''}</td>
++                </tr>))}</tbody>
++            </>
++          ) : (
++            <>
++              <thead className="bg-neutral-50 text-left text-xs text-neutral-500"><tr>{['Signed in', 'Firm', 'Who', 'IP', 'Device', 'Signed out'].map(h => <th key={h} className="px-3 py-2">{h}</th>)}</tr></thead>
++              <tbody>{isLoading ? <tr><td colSpan={6} className="px-3 py-6 text-center text-neutral-400">Loading…</td></tr> : (data?.logins ?? []).map(l => (
++                <tr key={l.id} className="border-t border-neutral-100">
++                  <td className="px-3 py-1.5 text-xs whitespace-nowrap">{when(l.login_at)}</td><td className="px-3 py-1.5">{l.firm}</td><td className="px-3 py-1.5">{l.who}</td>
++                  <td className="px-3 py-1.5 text-xs">{l.ip ?? '—'}</td><td className="px-3 py-1.5 text-xs text-neutral-500 max-w-xs truncate" title={l.device ?? ''}>{l.device ?? '—'}</td>
++                  <td className="px-3 py-1.5 text-xs">{when(l.revoked_at)}</td>
++                </tr>))}</tbody>
++            </>
++          )}
++        </table>
++      </div>
++    </>
++  )
++}
+--- live/frontend/src/layouts/SearchDialog.tsx
++++ new/frontend/src/layouts/SearchDialog.tsx
+@@ -0,0 +1,81 @@
++import { useEffect, useMemo, useState } from 'react'
++import { useQuery } from '@tanstack/react-query'
++import { useNavigate } from 'react-router-dom'
++import { Briefcase, FileText, Search, User as UserIcon, ClipboardList } from 'lucide-react'
++import { Modal } from '@/shared/components/Modal'
++import { G } from '@/shared/components/GrayKpi'
++import { clientsApi } from '@/shared/api/clients'
++import { documentsApi } from '@/shared/api/documents'
++import { usersApi } from '@/shared/api/users'
++import { workApi } from '@/shared/api/workcenter'
++import { usePermission } from '@/shared/hooks/usePermission'
++
++interface Hit { key: string; kind: string; title: string; detail: string; go: () => void }
++
++/** One search over what this person may already see: clients, documents, work items and people. Nothing new is sent to the server. */
++export function SearchDialog({ onClose }: { onClose: () => void }) {
++  const nav = useNavigate()
++  const { isClient, isSuperAdmin, isAdmin, canAccess } = usePermission()
++  const staff = !isClient()
++  const [q, setQ] = useState('')
++  const clients = useQuery({ queryKey: ['clients'], queryFn: () => clientsApi.list().then(r => r.data), enabled: staff && canAccess('clients') })
++  const docs = useQuery({ queryKey: ['documents', 'search'], queryFn: () => documentsApi.list(), enabled: canAccess('documents') || isClient() })
++  const work = useQuery({ queryKey: ['workcenter'], queryFn: () => workApi.board(), enabled: staff })
++  const people = useQuery({ queryKey: ['users'], queryFn: () => usersApi.list().then(r => r.data), enabled: isSuperAdmin() || isAdmin() })
++
++  const hits = useMemo<Hit[]>(() => {
++    const words = q.trim().toLowerCase().split(/\s+/).filter(Boolean)
++    if (!words.length) return []
++    const has = (...texts: (string | undefined | null)[]) => { const t = texts.filter(Boolean).join(' ').toLowerCase(); return words.every(w => t.includes(w)) }
++    const go = (path: string) => () => { onClose(); nav(path) }
++    return [
++      ...(clients.data ?? []).filter(c => has(c.legal_name, c.trade_name, c.pan, c.contact_name, c.contact_email, c.contact_phone))
++        .map(c => ({ key: `c${c.id}`, kind: 'Client', title: c.legal_name, detail: [c.trade_name, c.pan].filter(Boolean).join(' · '), go: go(`/clients/${c.id}`) })),
++      ...(work.data?.items ?? []).filter(i => has(i.title, i.client, i.code))
++        .map(i => ({ key: `w${i.id}`, kind: 'Work', title: i.title, detail: [i.client, i.status].filter(Boolean).join(' · '), go: go(`/workcenter?item=${i.id}`) })),
++      ...(docs.data ?? []).filter(d => has(d.original_file_name, d.name, d.client_name, d.document_type, d.financial_year))
++        .map(d => ({ key: `d${d.id}`, kind: 'Document', title: d.original_file_name, detail: [d.client_name, d.document_type, d.financial_year].filter(Boolean).join(' · '), go: go(d.client_id && staff ? `/clients/${d.client_id}?tab=documents` : '/documents') })),
++      ...(people.data ?? []).filter(u => has(u.full_name, u.email, u.code, u.phone))
++        .map(u => ({ key: `u${u.id}`, kind: 'Person', title: u.full_name, detail: [u.code, u.email].filter(Boolean).join(' · '), go: go(`/users?user=${u.id}`) })),
++    ].slice(0, 40)
++  }, [q, clients.data, work.data, docs.data, people.data, nav, onClose, staff])
++
++  const [active, setActive] = useState(0)
++  useEffect(() => setActive(0), [q])
++  const icon = { Client: Briefcase, Work: ClipboardList, Document: FileText, Person: UserIcon } as Record<string, typeof Search>
++  const loading = [clients, docs, work, people].some(x => x.isFetching)
++
++  return (
++    <Modal open onOpenChange={o => { if (!o) onClose() }} title="Search" size="md">
++      <div className="flex items-center gap-2 rounded-xl px-3 py-2" style={{ border: `1px solid ${G.border}` }}>
++        <Search className="h-4 w-4 shrink-0" style={{ color: G.icon }} />
++        <input autoFocus value={q} onChange={e => setQ(e.target.value)} placeholder="Client, PAN, document, work item or person…"
++          className="flex-1 bg-transparent text-sm outline-none" aria-label="Search"
++          onKeyDown={e => {
++            if (e.key === 'ArrowDown') { e.preventDefault(); setActive(a => Math.min(a + 1, hits.length - 1)) }
++            if (e.key === 'ArrowUp') { e.preventDefault(); setActive(a => Math.max(a - 1, 0)) }
++            if (e.key === 'Enter' && hits[active]) hits[active].go()
++          }} />
++      </div>
++      <ul className="mt-3 max-h-[50vh] overflow-auto" role="listbox">
++        {hits.map((h, i) => {
++          const Icon = icon[h.kind]
++          return (
++            <li key={h.key} role="option" aria-selected={i === active}>
++              <button type="button" onClick={h.go} onMouseEnter={() => setActive(i)}
++                className="w-full flex items-center gap-3 rounded-lg px-3 py-2 text-left"
++                style={{ background: i === active ? G.canvas : 'transparent' }}>
++                <Icon className="h-4 w-4 shrink-0" style={{ color: G.brand }} />
++                <span className="min-w-0 flex-1">
++                  <span className="block text-sm font-semibold truncate" style={{ color: G.primary }}>{h.title}</span>
++                  <span className="block text-xs truncate" style={{ color: G.secondary }}>{h.kind}{h.detail ? ` · ${h.detail}` : ''}</span>
++                </span>
++              </button>
++            </li>
++          )
++        })}
++      </ul>
++      {q.trim() && !hits.length && <p className="mt-3 text-sm" style={{ color: G.secondary }}>{loading ? 'Searching…' : 'Nothing found.'}</p>}
++    </Modal>
++  )
++}
+--- live/frontend/src/shared/api/platform.ts
++++ new/frontend/src/shared/api/platform.ts
+@@ -0,0 +1,39 @@
++import api from './client'
++
++export interface Firm {
++  id: string; code: string; name: string; email: string; mobile: string; gstin: string | null; pan: string | null; plan: string
++  max_users: number; storage_limit_gb: number; is_active: boolean; created_at: string; users: number; active_users: number; clients: number
++  documents: number; stored_bytes: number; current_year: string | null; last_login: string | null
++  subscription_status: string | null; subscription_expiry: string | null
++}
++export interface FirmUser {
++  id: string; code: string | null; full_name: string; email: string; phone: string | null; role: string; is_active: boolean
++  last_login: string | null; failed_logins: number; locked: boolean
++}
++export interface Subscription {
++  id: string; firm_id: string; firm: string; code: string; plan: string; plan_type: string; max_users: number; max_clients: number
++  storage_limit_gb: number; billing_frequency: string; start_date: string; expiry_date: string; status: string; amount_paid: string | number | null; currency: string | null
++}
++export interface Invoice { id: string; firm_id: string; firm: string; invoice_no: string; amount: string | number; status: string; due_date: string; paid_at: string | null }
++export interface ActivityRow { id: string; created_at: string; firm: string; who: string | null; entity_type: string; entity_id: string; action: string; details: Record<string, unknown> | null }
++export interface LoginRow { id: string; login_at: string; firm: string; who: string; ip: string | null; device: string | null; revoked_at: string | null; expires_at: string }
++
++export interface NewFirm {
++  code: string; name: string; email: string; mobile: string; gstin?: string; pan?: string; plan: string; max_users: number; max_clients: number
++  storage_limit_gb: number; amount: number; admin_name: string; admin_email: string; admin_mobile?: string; admin_password: string
++}
++
++export const platformApi = {
++  firms: () => api.get<Firm[]>('/platform/firms').then(r => r.data),
++  createFirm: (d: NewFirm) => api.post<Firm>('/platform/firms', d).then(r => r.data),
++  updateFirm: (id: string, d: Partial<Pick<Firm, 'name' | 'email' | 'mobile' | 'is_active' | 'max_users' | 'storage_limit_gb'>>) =>
++    api.patch<Firm>(`/platform/firms/${id}`, d).then(r => r.data),
++  users: (firmId: string) => api.get<FirmUser[]>(`/platform/firms/${firmId}/users`).then(r => r.data),
++  resetPassword: (userId: string, new_password: string) => api.post(`/platform/users/${userId}/reset-password`, { new_password }),
++  switchUser: (userId: string, is_active: boolean) => api.put(`/platform/users/${userId}/active`, { is_active }),
++  billing: () => api.get<{ subscriptions: Subscription[]; invoices: Invoice[] }>('/platform/billing').then(r => r.data),
++  updateSubscription: (id: string, d: { plan?: string; status?: string; expiry_date?: string; max_users?: number; max_clients?: number; amount_paid?: number }) =>
++    api.patch<Subscription>(`/platform/subscriptions/${id}`, d).then(r => r.data),
++  logs: (firmId?: string, limit = 200) =>
++    api.get<{ activity: ActivityRow[]; logins: LoginRow[] }>('/platform/logs', { params: { firm_id: firmId || undefined, limit } }).then(r => r.data),
++}
+--- live/frontend/src/shared/components/PhotoPicker.tsx
++++ new/frontend/src/shared/components/PhotoPicker.tsx
+@@ -0,0 +1,50 @@
++import { useRef, useState } from 'react'
++import { useQueryClient } from '@tanstack/react-query'
++import { toast } from 'sonner'
++import { documentsApi, errorText } from '@/shared/api/documents'
++import { usePhoto } from '@/shared/hooks/usePhoto'
++import { G } from '@/shared/components/GrayKpi'
++
++/** Shows and changes a person's photo or a client's logo (PNG or JPG, at most 2 MB). The old photo is kept; the newest is shown. */
++export function PhotoPicker({ kind, id, name, canChange }: { kind: 'user' | 'client'; id: string; name: string; canChange: boolean }) {
++  const qc = useQueryClient()
++  const photo = usePhoto(kind, id)
++  const input = useRef<HTMLInputElement>(null)
++  const [busy, setBusy] = useState(false)
++  const initials = name.split(' ').map(n => n[0]).join('').slice(0, 2).toUpperCase()
++
++  async function pick(file?: File) {
++    if (!file) return
++    if (!/\.(png|jpe?g)$/i.test(file.name)) { toast.error('Choose a PNG or JPG picture.'); return }
++    if (file.size > 2 * 1024 * 1024) { toast.error('The picture may be at most 2 MB.'); return }
++    setBusy(true)
++    try {
++      await documentsApi.upload(file, kind === 'user'
++        ? { owner_scope: 'staff', module: 'profile', category: 'image' }
++        : { owner_scope: 'client', client_id: id, module: 'profile', category: 'image' })
++      await qc.invalidateQueries({ queryKey: ['documents', 'profile'] })
++      toast.success(kind === 'user' ? 'Photo saved' : 'Logo saved')
++    } catch (e) {
++      toast.error(errorText(e))
++    } finally {
++      setBusy(false)
++      if (input.current) input.current.value = ''
++    }
++  }
++
++  return (
++    <div className="flex items-center gap-3">
++      <span className="flex h-12 w-12 items-center justify-center rounded-xl overflow-hidden text-sm font-black text-white shrink-0" style={{ background: 'var(--color-sidebar)' }}>
++        {photo ? <img src={photo} alt={kind === 'user' ? 'Photo' : 'Logo'} className="h-12 w-12 object-cover" /> : initials}
++      </span>
++      {canChange && (
++        <>
++          <input ref={input} type="file" accept=".png,.jpg,.jpeg" className="hidden" onChange={e => pick(e.target.files?.[0])} aria-label={kind === 'user' ? 'Choose a photo' : 'Choose a logo'} />
++          <button type="button" disabled={busy} onClick={() => input.current?.click()} className="text-xs font-semibold" style={{ color: G.brand }}>
++            {busy ? 'Saving…' : photo ? (kind === 'user' ? 'Change photo' : 'Change logo') : (kind === 'user' ? 'Add photo' : 'Add logo')}
++          </button>
++        </>
++      )}
++    </div>
++  )
++}
+--- live/frontend/src/shared/hooks/usePhoto.ts
++++ new/frontend/src/shared/hooks/usePhoto.ts
+@@ -0,0 +1,13 @@
++import { useQuery } from '@tanstack/react-query'
++import { documentsApi } from '@/shared/api/documents'
++
++/** The newest profile photo of a person (`user`) or logo of a client (`client`), as a short-lived link; undefined when there is none.
++ *  Photos are kept in S3 under common/…/profile_images/ (module "profile"). */
++export function usePhoto(kind: 'user' | 'client', id?: string | null) {
++  const photos = useQuery({ queryKey: ['documents', 'profile'], queryFn: () => documentsApi.list({ module: 'profile' }), enabled: Boolean(id), staleTime: 5 * 60_000 })
++  const mine = (photos.data ?? [])
++    .filter(d => kind === 'user' ? d.owner_scope === 'staff' && d.owner_user_id === id : d.owner_scope === 'client' && d.client_id === id)
++    .sort((a, b) => b.uploaded_at.localeCompare(a.uploaded_at))[0]
++  const link = useQuery({ queryKey: ['photo-link', mine?.id], queryFn: () => documentsApi.link(mine!.id), enabled: Boolean(mine), staleTime: 4 * 60_000 })
++  return link.data
++}
