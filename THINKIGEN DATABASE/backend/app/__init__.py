@@ -1,3 +1,0 @@
-"""
-Thinkigen Backend Application Package.
-"""
