@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     two_step_login: bool = False
     portal_secret_key: Optional[SecretStr] = None  # locks saved portal passwords (scripts/make_portal_key.py)
     s3_endpoint_url: Optional[str] = None  # only for a local S3 stand-in (tests)
+    storage_jobs_enabled: bool = True
+    parquet_export_interval_seconds: int = 300
+    storage_cleanup_interval_seconds: int = 3600
+    abandoned_upload_hours: int = 24
     # WhatsApp Business Platform (Cloud API). Empty = only the test channel works. See docs/AuditLens_Communication_Module_2026-12-12.md
     whatsapp_token: Optional[SecretStr] = None
     whatsapp_phone_number_id: Optional[str] = None

@@ -146,3 +146,9 @@ def discard(key: str) -> None:
         _client().delete_object(Bucket=location()[1], Key=key)
     except (ClientError, BotoCoreError):
         pass
+
+
+def delete(key: str) -> None:
+    """Deletes an object from S3 and raises StorageError if S3 refuses or fails."""
+    with _errors():
+        _client().delete_object(Bucket=location()[1], Key=key)

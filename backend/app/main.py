@@ -1,4 +1,6 @@
+import asyncio
 import logging
+import sys
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
@@ -12,6 +14,7 @@ from psycopg_pool import PoolTimeout
 from app.core import db
 from app.core.config import get_settings
 from app.core.ids import NumberIdJSON, NumberIdMiddleware
+from app.core.storage import jobs as storage_jobs
 from app.modules.alerts.router import router as alerts_router
 from app.modules.auth.router import router as auth_router
 from app.modules.clients.router import router as clients_router
@@ -29,8 +32,21 @@ from app.modules.workcenter.router import router as workcenter_router
 @asynccontextmanager
 async def lifespan(_: FastAPI):
     db.get_pool()
-    yield
-    db.close_pool()
+    stop_jobs = asyncio.Event()
+    jobs_task = None
+    # Skip automatic background ticks under pytest so storage tests remain deterministic.
+    if get_settings().storage_jobs_enabled and "pytest" not in sys.modules:
+        jobs_task = asyncio.create_task(storage_jobs.scheduler_loop(stop_jobs))
+    try:
+        yield
+    finally:
+        if jobs_task is not None:
+            stop_jobs.set()
+            try:
+                await jobs_task
+            except asyncio.CancelledError:
+                pass
+        db.close_pool()
 
 
 def create_app() -> FastAPI:

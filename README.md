@@ -57,3 +57,4 @@ Not built: reading figures or clients from Excel files, filing on the GST/TRACES
 
 Before real use: change the demo logins' passwords, use SSL for PostgreSQL, move to Python 3.10 or newer, and have the tax rates, due dates and audit clause lists checked by a CA.
 `frontend/tailwind.config.js` is reconstructed from `src/styles/tokens.css` (the original config was not in the supplied source).
+
